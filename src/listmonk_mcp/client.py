@@ -328,7 +328,8 @@ class ListmonkClient:
         body: str | None = None,
         template_id: int | None = None,
         tags: list[str] | None = None,
-        daily_limit: int | None = None
+        daily_limit: int | None = None,
+        exclude_unengaged: int | None = None
     ) -> dict[str, Any]:
         """Create a new campaign."""
         data: dict[str, Any] = {
@@ -346,6 +347,8 @@ class ListmonkClient:
             data["template_id"] = template_id
         if daily_limit is not None:
             data["daily_limit"] = daily_limit
+        if exclude_unengaged is not None:
+            data["exclude_unengaged"] = exclude_unengaged
 
         return await self._request("POST", "/api/campaigns", json_data=data)
 
@@ -357,11 +360,13 @@ class ListmonkClient:
         lists: list[int] | None = None,
         body: str | None = None,
         tags: list[str] | None = None,
-        daily_limit: int | None = None
+        daily_limit: int | None = None,
+        exclude_unengaged: int | None = None
     ) -> dict[str, Any]:
         """Update an existing campaign.
 
         If lists is not provided, fetches the current campaign's lists to preserve them.
+        Fields left as None are not sent, so Listmonk keeps their current values.
         """
         # If lists not provided, fetch current campaign to get existing lists
         if lists is None:
@@ -381,24 +386,29 @@ class ListmonkClient:
             data["tags"] = tags
         if daily_limit is not None:
             data["daily_limit"] = daily_limit
+        if exclude_unengaged is not None:
+            data["exclude_unengaged"] = exclude_unengaged
 
         return await self._request("PUT", f"/api/campaigns/{campaign_id}", json_data=data)
 
     async def get_recipient_estimate(
-        self, list_ids: list[int], campaign_type: str = "regular"
+        self, list_ids: list[int], campaign_type: str = "regular", exclude_unengaged: int = 0
     ) -> dict[str, Any]:
         """Get the approximate recipient count for a set of lists.
 
         campaign_type is "regular" or "optin". Opt-in campaigns go to unconfirmed
         subscribers, so they are counted differently.
 
-        Requires the KVSocial Listmonk fork (GET /api/campaigns/estimate).
+        With exclude_unengaged > 0, the response also carries "excluded": the exact
+        number of distinct subscribers the unengaged exclusion would skip.
+
+        Requires the KVSocial Listmonk fork (GET /api/campaigns/estimate;
+        exclude_unengaged needs v6.2.0-kvs.7 or later).
         """
-        return await self._request(
-            "GET",
-            "/api/campaigns/estimate",
-            params={"list_id": list_ids, "type": campaign_type},
-        )
+        params: dict[str, Any] = {"list_id": list_ids, "type": campaign_type}
+        if exclude_unengaged:
+            params["exclude_unengaged"] = exclude_unengaged
+        return await self._request("GET", "/api/campaigns/estimate", params=params)
 
     async def send_campaign(self, campaign_id: int) -> dict[str, Any]:
         """Send a campaign immediately."""

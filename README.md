@@ -223,6 +223,33 @@ and `daily_limit` is ignored.
   current 24-hour window, and when the next window opens once the limit is
   reached.
 
+## Excluding Unengaged Subscribers
+
+This needs KVSocial Listmonk `v6.2.0-kvs.7` or later
+([KVSocial/listmonk#10](https://github.com/KVSocial/listmonk/pull/10),
+database migration `v6.2.1-kvs.4`).
+
+A campaign can skip subscribers who have stopped engaging. With
+`exclude_unengaged=N` (1 to 10), a subscriber is skipped when they received at
+least N campaigns more than 48 hours ago and have not opened or clicked
+anything since the oldest of those deliveries. Subscribers who have received
+fewer than N campaigns are always kept, and opt-in campaigns are never
+filtered. `0` turns it off, which is the default.
+
+- `create_campaign(..., exclude_unengaged=2)` turns it on for a new campaign and
+  reports how many subscribers will be skipped.
+- `update_campaign(campaign_id, exclude_unengaged=N)` changes it, and `0` turns it
+  off. Leaving it out keeps the current setting, and so do the body-editing tools.
+  Once a campaign has started sending, Listmonk keeps the value it started with;
+  the tool says so instead of reporting a change.
+- `estimate_campaign_recipients(lists, exclude_unengaged=2)` also returns the
+  exact number of distinct subscribers that would be skipped right now, and
+  bases the "days to send" figure on the remaining recipients.
+- `get_campaign` shows the setting, and `get_campaigns` marks campaigns that
+  use it with "Skips unengaged (last N)".
+- On a Listmonk server without the feature, the tools warn that the setting
+  was not confirmed rather than reporting success.
+
 `get_mailing_lists` supports `page`, `per_page` (default 100), `query`, and
 `status`. The configured Listmonk server controls any maximum. The response
 reports the API's total separately from the number of lists returned on the

@@ -127,15 +127,17 @@ class EstimateClient(FakeClient):
         self.supports_estimate = supports_estimate
         self.estimate_ids: list[int] | None = None
         self.estimate_type: str | None = None
+        self.estimate_exclude: int | None = None
 
     async def get_recipient_estimate(
-        self, list_ids: list[int], campaign_type: str = "regular"
+        self, list_ids: list[int], campaign_type: str = "regular", exclude_unengaged: int = 0
     ) -> dict[str, object]:
         if not self.supports_estimate:
             raise RuntimeError("404")
         self.estimate_ids = list_ids
         self.estimate_type = campaign_type
-        return {"data": {"count": 5000}}
+        self.estimate_exclude = exclude_unengaged
+        return {"data": {"count": 5000, "excluded": 1200 if exclude_unengaged else 0}}
 
 
 @pytest.mark.asyncio
