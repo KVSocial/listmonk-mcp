@@ -594,11 +594,15 @@ async def get_campaigns(
         campaign_items = []
         for c in campaigns:
             lists_str = ", ".join(str(lst.get("id")) for lst in c.get("lists", []))
-            campaign_items.append(
+            item = (
                 f"- ID: {c.get('id')} | {c.get('name')} | "
                 f"Status: {c.get('status', 'unknown')} | "
                 f"Lists: [{lists_str}]"
             )
+            exclude_n = int(c.get("exclude_unengaged") or 0)
+            if exclude_n > 0:
+                item += f" | Skips unengaged (last {exclude_n})"
+            campaign_items.append(item)
 
         return f"Found {total} campaigns (showing {len(campaigns)}):\n" + "\n".join(campaign_items)
 
@@ -628,7 +632,7 @@ Status: {campaign.get('status')}
 Template ID: {campaign.get('template_id')}
 Lists: [{lists_str}]
 Content Type: {campaign.get('content_type', 'richtext')}
-Daily Limit: {_daily_limit_summary(campaign)}
+Daily Limit: {_daily_limit_summary(campaign)}{_exclude_unengaged_line(campaign)}
 
 Body:
 {body}"""
@@ -646,7 +650,8 @@ async def create_campaign(
     body: str | None = None,
     template_id: int | None = None,
     tags: list[str] | None = None,
-    daily_limit: int = 0
+    daily_limit: int = 0,
+    exclude_unengaged: int = 0
 ) -> str:
     """
     Create a new email campaign.
@@ -662,6 +667,11 @@ async def create_campaign(
         tags: Campaign tags
         daily_limit: Max e-mails to send per 24 hours (0 = no limit). When the limit
             is hit, sending pauses and resumes at the same time the next day.
+        exclude_unengaged: Skip unengaged subscribers (0 = off, the default). With N
+            from 1 to 10, a subscriber is skipped when they received at least N
+            campaigns more than 48 hours ago and have not opened or clicked anything
+            since the oldest of those. Subscribers with fewer deliveries are kept.
+            Regular campaigns only.
     """
     async def _create_campaign_logic() -> str:
         client = get_client()
@@ -674,6 +684,9 @@ async def create_campaign(
             return "Error: Mailing list IDs must be unique."
         if daily_limit < 0:
             return "Error: daily_limit must be 0 (no limit) or a positive number."
+        exclude_error = _exclude_unengaged_error(exclude_unengaged, type)
+        if exclude_error:
+            return exclude_error
 
         # Resolve each ID before creating anything so a stale or mistyped ID
         # cannot silently produce a campaign with the wrong audience.
@@ -694,7 +707,8 @@ async def create_campaign(
             body=body,
             template_id=template_id,
             tags=tags or [],
-            daily_limit=daily_limit
+            daily_limit=daily_limit,
+            exclude_unengaged=exclude_unengaged or None
         )
 
         campaign_data = result.get("data", {})
@@ -707,11 +721,14 @@ async def create_campaign(
             f"Successfully created campaign '{name}' (ID: {campaign_id}). "
             f"Target lists: {target_summary}"
         )
-        estimate = await _recipient_estimate(lists, type)
+        estimate = await _recipient_estimate(lists, type, exclude_unengaged)
         if estimate is not None:
-            message += f". {_format_estimate(estimate, daily_limit)}"
+            count, excluded = estimate
+            message += f". {_format_estimate(count, daily_limit, excluded if exclude_unengaged else None)}"
         elif daily_limit:
             message += f". Daily limit: {daily_limit:,}/day"
+        if exclude_unengaged:
+            message += _exclude_unengaged_outcome(campaign_data, exclude_unengaged)
         return message
 
     return await safe_execute_async(_create_campaign_logic)  # type: ignore[no-any-return]
@@ -725,7 +742,8 @@ async def update_campaign(
     lists: list[int] | None = None,
     body: str | None = None,
     tags: list[str] | None = None,
-    daily_limit: int | None = None
+    daily_limit: int | None = None,
+    exclude_unengaged: int | None = None
 ) -> str:
     """
     Update an existing campaign.
@@ -743,33 +761,109 @@ async def update_campaign(
         daily_limit: Max e-mails to send per 24 hours (0 removes the limit).
             Running campaigns must be paused before they can be edited. Leave
             this out to keep the current limit.
+        exclude_unengaged: Skip unengaged subscribers: 0 turns it off, 1 to 10 sets
+            how many recent campaigns to check. Leave this out to keep the current
+            setting. It can only change before a campaign starts sending; after
+            that Listmonk keeps the value the campaign started with.
     """
     async def _update_campaign_logic() -> str:
         if daily_limit is not None and daily_limit < 0:
             return "Error: daily_limit must be 0 (no limit) or a positive number."
+        exclude_error = _exclude_unengaged_error(exclude_unengaged)
+        if exclude_error:
+            return exclude_error
         client = get_client()
-        await client.update_campaign(
+        result = await client.update_campaign(
             campaign_id=campaign_id,
             name=name,
             subject=subject,
             lists=lists,
             body=body,
             tags=tags,
-            daily_limit=daily_limit
+            daily_limit=daily_limit,
+            exclude_unengaged=exclude_unengaged
         )
 
-        return f"Successfully updated campaign {campaign_id}"
+        message = f"Successfully updated campaign {campaign_id}"
+        if exclude_unengaged is not None:
+            data = result.get("data", {}) if isinstance(result, dict) else {}
+            message += _exclude_unengaged_outcome(data, exclude_unengaged)
+        return message
 
     return await safe_execute_async(_update_campaign_logic)  # type: ignore[no-any-return]
 
 
+MAX_EXCLUDE_UNENGAGED = 10
+
+
+def _exclude_unengaged_error(value: int | None, campaign_type: str = "regular") -> str | None:
+    """Validate an exclude_unengaged value the way Listmonk does (0 to 10)."""
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= MAX_EXCLUDE_UNENGAGED:
+        return (
+            "Error: exclude_unengaged must be 0 (off) or the number of recent "
+            f"campaigns to check, from 1 to {MAX_EXCLUDE_UNENGAGED}."
+        )
+    if value and campaign_type != "regular":
+        return "Error: exclude_unengaged only applies to regular campaigns, not opt-in campaigns."
+    return None
+
+
+def _campaigns_noun(n: int) -> str:
+    return "campaign" if n == 1 else "campaigns"
+
+
+def _exclude_unengaged_line(campaign: dict[str, Any]) -> str:
+    """Return the "Exclude Unengaged" line for a campaign, or "" if the server doesn't support it."""
+    if "exclude_unengaged" not in campaign:
+        return ""
+    n = int(campaign.get("exclude_unengaged") or 0)
+    if n <= 0:
+        return "\nExclude Unengaged: off"
+    text = (
+        f"\nExclude Unengaged: on, last {n} {_campaigns_noun(n)} "
+        "(skips subscribers with no opens or clicks since then)"
+    )
+    if campaign.get("type") == "optin":
+        text += "; not applied to opt-in campaigns"
+    return text
+
+
+def _exclude_unengaged_outcome(campaign: dict[str, Any], requested: int) -> str:
+    """Describe what Listmonk actually stored for exclude_unengaged after a create or update."""
+    if "exclude_unengaged" not in campaign:
+        return (
+            ". Warning: this Listmonk server did not confirm exclude_unengaged; it needs "
+            "the KVSocial fork v6.2.0-kvs.7 or later, so the setting may not have been saved"
+        )
+    stored = int(campaign.get("exclude_unengaged") or 0)
+    if stored != requested:
+        state = "off" if stored == 0 else f"last {stored} {_campaigns_noun(stored)}"
+        return (
+            f". Note: Listmonk kept exclude_unengaged at {state} because the campaign has "
+            "already started; its audience was fixed when sending began"
+        )
+    if stored == 0:
+        return ". Unengaged exclusion is off"
+    return (
+        f". Skips unengaged subscribers (no opens or clicks in their last "
+        f"{stored} {_campaigns_noun(stored)})"
+    )
+
+
 async def _recipient_estimate(
-    list_ids: list[int], campaign_type: str = "regular"
-) -> int | None:
-    """Return the approximate recipient count, or None if the server doesn't support it."""
+    list_ids: list[int], campaign_type: str = "regular", exclude_unengaged: int = 0
+) -> tuple[int, int | None] | None:
+    """Return (count, excluded), or None if the server doesn't support estimates.
+
+    excluded is None when the server didn't report it.
+    """
     try:
-        result = await get_client().get_recipient_estimate(list_ids, campaign_type)
-        return int(result.get("data", {}).get("count", 0))
+        result = await get_client().get_recipient_estimate(list_ids, campaign_type, exclude_unengaged)
+        data = result.get("data", {})
+        excluded = data.get("excluded")
+        return int(data.get("count", 0)), (int(excluded) if excluded is not None else None)
     except Exception:
         return None
 
@@ -812,17 +906,27 @@ def _daily_limit_summary(campaign: dict[str, Any], now: datetime | None = None) 
     return text + ")"
 
 
-def _format_estimate(count: int, daily_limit: int | None = None) -> str:
+def _format_estimate(
+    count: int, daily_limit: int | None = None, excluded: int | None = None
+) -> str:
+    """Describe an estimate. excluded is None when the unengaged exclusion is not in play."""
     text = f"Approx. {count:,} recipients"
-    if daily_limit and count:
-        days = -(-count // daily_limit)
+    if excluded is not None:
+        if excluded:
+            noun = "subscriber" if excluded == 1 else "subscribers"
+            text += f"; {excluded:,} unengaged {noun} will be skipped"
+        else:
+            text += "; no unengaged subscribers will be skipped"
+    sendable = max(count - (excluded or 0), 0)
+    if daily_limit and sendable:
+        days = -(-sendable // daily_limit)
         text += f"; at {daily_limit:,}/day this takes about {days} day(s)"
     return text
 
 
 @mcp.tool()
 async def estimate_campaign_recipients(
-    lists: list[int], daily_limit: int = 0, type: str = "regular"
+    lists: list[int], daily_limit: int = 0, type: str = "regular", exclude_unengaged: int = 0
 ) -> str:
     """
     Estimate how many contacts a campaign sent to these lists would reach.
@@ -837,15 +941,31 @@ async def estimate_campaign_recipients(
         lists: Mailing list IDs
         daily_limit: Optional daily send limit, to estimate how many days sending takes
         type: Campaign type (regular, optin)
+        exclude_unengaged: Optional. With N from 1 to 10, also report exactly how many
+            distinct subscribers the unengaged exclusion would skip right now (no opens
+            or clicks since their last N delivered campaigns). Regular campaigns only.
     """
     async def _estimate_logic() -> str:
         if not lists:
             return "Error: At least one mailing list ID is required."
         if type not in ("regular", "optin"):
             return "Error: type must be 'regular' or 'optin'."
-        result = await get_client().get_recipient_estimate(lists, type)
-        count = int(result.get("data", {}).get("count", 0))
-        return _format_estimate(count, daily_limit)
+        exclude_error = _exclude_unengaged_error(exclude_unengaged, type)
+        if exclude_error:
+            return exclude_error
+        result = await get_client().get_recipient_estimate(lists, type, exclude_unengaged)
+        data = result.get("data", {})
+        count = int(data.get("count", 0))
+        if not exclude_unengaged:
+            return _format_estimate(count, daily_limit)
+        excluded = data.get("excluded")
+        if excluded is None:
+            return (
+                _format_estimate(count, daily_limit)
+                + " (this Listmonk server doesn't report unengaged subscribers; it needs "
+                "the KVSocial fork v6.2.0-kvs.7 or later)"
+            )
+        return _format_estimate(count, daily_limit, int(excluded))
 
     return await safe_execute_async(_estimate_logic)  # type: ignore[no-any-return]
 
