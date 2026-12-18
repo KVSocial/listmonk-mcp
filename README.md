@@ -25,7 +25,7 @@ This server will bridge the MCP protocol with Listmonk's REST API, providing a s
 ## Features
 
 - **Complete Listmonk API Coverage**: All major Listmonk operations supported
-- **30 MCP Tools**: Comprehensive subscriber, list, campaign, and template management
+- **32 MCP Tools**: Comprehensive subscriber, list, campaign, and template management
 - **MCP Resources**: Easy access to subscriber, list, campaign, and template data
 - **Async Operations**: Built with modern async/await patterns
 - **Type Safety**: Full Pydantic model validation
@@ -195,6 +195,23 @@ The campaign tool verifies every target list with Listmonk before creating the
 campaign. Creating a campaign does not send it; `send_campaign` is a separate,
 explicit operation.
 
+## Sending and Scheduling
+
+- `schedule_campaign(campaign_id, send_at)` takes an ISO 8601 time with a
+  timezone, in the future (for example `2026-12-25T10:00:00Z`). Listmonk's
+  status endpoint ignores a send time, so the tool first saves it with a
+  campaign update (keeping the campaign's lists, attribs, attachments, content
+  and other settings), then sets the status to scheduled, then reads the
+  campaign back. It reports success only when Listmonk stored that status and
+  time; otherwise it says what was and wasn't saved. A campaign that is already
+  scheduled gets the new time.
+- `send_campaign(campaign_id)` reports what Listmonk did: a campaign with a
+  saved send time is scheduled for that time instead of sent, and the tool says
+  so.
+- `update_campaign` and the body-editing tools send the campaign's lists and
+  attribs back with every update, because Listmonk replaces lists and clears
+  attribs that an update leaves out.
+
 ## Recipient Estimates and Daily Send Limits
 
 These features need a KVSocial Listmonk release that includes
@@ -247,6 +264,48 @@ filtered. `0` turns it off, which is the default.
   bases the "days to send" figure on the remaining recipients.
 - `get_campaign` shows the setting, and `get_campaigns` marks campaigns that
   use it with "Skips unengaged (last N)".
+- On a Listmonk server without the feature, the tools warn that the setting
+  was not confirmed rather than reporting success.
+
+## Gmail Anti-Promo Text (experimental)
+
+This needs KVSocial Listmonk `v6.2.0-kvs.12` or later
+([KVSocial/listmonk#14](https://github.com/KVSocial/listmonk/pull/14)) with an
+AI key set on the server.
+
+With `anti_promo=true`, an AI writes about 3,000 words on the email's topics,
+free of spam-trigger words, and adds them to the email hidden, to keep it out of
+Gmail's Promotions tab. In tests it moved soft-promotional emails (webinar
+invites, product notes) to Primary or Updates, but did not help hard-sell
+emails. Google's sender guidelines advise against hidden content, so it can
+hurt sender reputation: the tools describe it as experimental, and it is off
+unless asked for.
+
+- `create_campaign(..., anti_promo=True)` turns it on **as an A/B test**: only
+  half the recipients get the text, so the halves can be compared. Pass
+  `anti_promo_ab=False` to give every recipient the text.
+- `update_campaign(campaign_id, anti_promo=True/False, anti_promo_ab=...)`
+  changes it. Turning it on starts an A/B test unless `anti_promo_ab=False` is
+  given; leaving both out keeps the current settings. They can only change
+  before the campaign starts sending.
+- HTML campaigns only (richtext, html, markdown); plain-text campaigns are
+  rejected, and so is `anti_promo_ab` without the text.
+- The text is written when the campaign is sent or scheduled, usually in 1 to
+  3 minutes. Until it is ready the campaign shows as "scheduled" and waits, then
+  sends by itself. `send_campaign` and `schedule_campaign` say so.
+- `get_campaign_anti_promo(campaign_id, include_text=False)` shows whether the
+  text is ready, its stats (words, rewritten sentences, words cut for length)
+  and, once an A/B test is sending, each half's results in distinct
+  subscribers: delivered (from the email provider's delivery events), opens,
+  clicks, spam complaints and bounces. Opens, clicks and complaints are shown
+  as a share of delivered emails when that is meaningful; bounces are a count
+  only, since Listmonk doesn't record how many emails each half was sent. The
+  tool notes missing delivery events and a campaign that is still sending.
+- `get_campaign` shows the setting and the text's status (not written yet,
+  queued, being written, ready, failed, out of date, and whether the campaign
+  waits for it), read from Listmonk's anti-promo endpoint. If that can't be
+  read, it says the status is unavailable. `get_campaigns` marks campaigns that
+  use it with "Anti-promo" or "Anti-promo (A/B)".
 - On a Listmonk server without the feature, the tools warn that the setting
   was not confirmed rather than reporting success.
 

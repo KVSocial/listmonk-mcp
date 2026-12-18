@@ -237,5 +237,7 @@ async def test_client_payloads(monkeypatch: pytest.MonkeyPatch) -> None:
     assert calls[0] == ("GET", "/api/campaigns/estimate", {"list_id": [4], "type": "regular", "exclude_unengaged": 2}, None)
     assert calls[1] == ("GET", "/api/campaigns/estimate", {"list_id": [4], "type": "regular"}, None)
     assert calls[2][3]["exclude_unengaged"] == 2  # type: ignore[index]
-    assert calls[3][3] == {"lists": [4], "exclude_unengaged": 0}
-    assert calls[4][3] == {"lists": [4], "subject": "S"}
+    # Each update reads the campaign first, to send its attribs back.
+    puts = [c[3] for c in calls if c[0] == "PUT"]
+    assert puts[0] == {"lists": [4], "attribs": {}, "exclude_unengaged": 0}
+    assert puts[1] == {"lists": [4], "attribs": {}, "subject": "S"}
