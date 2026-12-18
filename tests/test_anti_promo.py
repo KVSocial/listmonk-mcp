@@ -1,12 +1,15 @@
 """The Gmail anti-promo text (anti_promo, anti_promo_ab) on campaign tools."""
 
+import json
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+import httpx
 import pytest
 
 import listmonk_mcp.server as server
 from listmonk_mcp.client import ListmonkAPIError, ListmonkClient
+from listmonk_mcp.config import Config
 
 
 class Client:
@@ -311,7 +314,8 @@ async def test_schedule_reports_failed_save(client: Client) -> None:
 
     result = await server.schedule_campaign(153, _future())
 
-    assert result.startswith("Error: the send time was not saved, so campaign 153 was not scheduled")
+    assert result.startswith("Error:") and "database is down" in result
+    assert "draft" in result and "no send time" in result
     assert client.status_requests == []
     assert client.campaign["status"] == "draft"
 
@@ -321,8 +325,7 @@ async def test_schedule_reports_different_stored_time(client: Client) -> None:
 
     result = await server.schedule_campaign(153, _future(15))
 
-    assert result.startswith("Error: Listmonk saved the send time as")
-    assert "was not scheduled" in result
+    assert result.startswith("Error:") and client.store_send_at in result and "draft" in result
     assert client.status_requests == []
 
 
@@ -333,9 +336,61 @@ async def test_schedule_reports_failed_status_change(client: Client) -> None:
 
     result = await server.schedule_campaign(153, when)
 
-    assert result.startswith(f"Error: the send time {when} was saved, but campaign 153 could not be scheduled")
-    assert "AI is not configured" in result
-    assert result.endswith("It is still draft.")
+    assert result.startswith("Error:") and when in result
+    assert "AI is not configured" in result and "draft" in result
+
+
+@pytest.mark.parametrize("lost", ["status", "reschedule", "draft_time", "verification"])
+async def test_schedule_lost_response(monkeypatch: pytest.MonkeyPatch, lost: str) -> None:
+    """Exercise the HTTP client, including its normal transport retry settings."""
+    when = _future()
+    campaign = {
+        "status": "scheduled" if lost == "reschedule" else "draft",
+        "send_at": _future(2),
+        "lists": [{"id": 4}],
+    }
+    writes: list[str] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.method == "PUT":
+            step = "status" if request.url.path.endswith("/status") else "time"
+            writes.append(step)
+            if step == "status":
+                if campaign["status"] == "scheduled":
+                    return httpx.Response(400, json={"message": "Already scheduled"})
+                campaign["status"] = "scheduled"
+            else:
+                campaign["send_at"] = json.loads(request.content)["send_at"]
+            if (step == "status" and lost == "status") or (
+                step == "time" and lost in ("reschedule", "draft_time")
+            ):
+                raise httpx.ReadTimeout("reply lost after commit", request=request)
+        elif lost == "verification" and "status" in writes:
+            return httpx.Response(503, json={"message": "read unavailable"})
+        return httpx.Response(200, json={"data": campaign})
+
+    client = ListmonkClient(Config(url="https://test.invalid", username="test", password="test", max_retries=1))
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http:
+        client._client = http
+        monkeypatch.setattr(server, "get_client", lambda: client)
+        result = await server.schedule_campaign(153, when)
+
+    assert writes == (["time"] if lost in ("reschedule", "draft_time") else ["time", "status"])
+    if lost == "verification":
+        assert "could not verify" in result and "before retrying" in result
+    elif lost == "draft_time":
+        assert result.startswith("Error:") and "draft" in result and when in result
+    else:
+        assert result.startswith(f"Successfully scheduled campaign 153 for {when}")
+
+
+async def test_reschedule_failure_reports_live_schedule(client: Client) -> None:
+    old = _future(8)
+    client.campaign.update(status="scheduled", send_at=old)
+    client.fail_update = "save failed"
+    result = await server.schedule_campaign(153, _future(15))
+    assert result.startswith("Error:") and old in result and "scheduled" in result
+    assert "was not scheduled" not in result
 
 
 async def test_schedule_rejects_running_campaign(client: Client) -> None:
@@ -349,14 +404,31 @@ async def test_schedule_rejects_running_campaign(client: Client) -> None:
 
 async def test_schedule_with_anti_promo(client: Client) -> None:
     client.campaign["anti_promo"] = True
+    client.anti_promo = {"status": "running", "held": True}
 
     result = await server.schedule_campaign(153, _future())
-    assert "anti-promo text is being written now" in result
+    assert "being written" in result and "waits" in result
 
     client.campaign.update(status="draft")
     client.anti_promo = {"configured": True, "status": "ready", "stale": False}
     result = await server.schedule_campaign(153, _future(30))
-    assert result.endswith("Its anti-promo text is ready")
+    assert result.endswith("Anti-promo text: ready")
+
+
+@pytest.mark.parametrize(("state", "expected"), [
+    ({"status": "failed", "held": True, "error": "no room"}, "failed: no room"),
+    ({"status": "pending"}, "queued"),
+    ({"status": "ready", "stale": True}, "out of date"),
+    ({"configured": True}, "not written yet"),
+    ({"configured": False}, "AI is not set up"),
+    (ListmonkAPIError("HTTP 503", status_code=503), "status unavailable"),
+])
+async def test_schedule_reports_actual_generation_state(client: Client, state: Any, expected: str) -> None:
+    client.campaign.update(status="scheduled", anti_promo=True)
+    client.anti_promo = state
+    result = await server.schedule_campaign(153, _future())
+    assert result.startswith("Successfully scheduled") and expected in result
+    assert "being written" not in result
 
 
 async def test_schedule_keeps_campaign_settings(client: Client) -> None:
@@ -373,7 +445,8 @@ async def test_client_update_sends_back_lists_and_attribs(monkeypatch: pytest.Mo
     stored = {"id": 9, "lists": [{"id": 4}, {"id": 5}], "attribs": {"utm": "x"}}
 
     async def fake_request(self: object, method: str, endpoint: str, params: object = None,
-                           json_data: object = None) -> dict[str, object]:
+                           json_data: object = None, *, retry: bool = True) -> dict[str, object]:
+        assert retry == (method == "GET")
         calls.append((method, endpoint, json_data))
         return {"data": stored}
 
@@ -408,10 +481,18 @@ async def test_send_with_saved_send_time_reports_schedule(client: Client) -> Non
 
 async def test_send_waits_for_anti_promo_text(client: Client) -> None:
     client.campaign["anti_promo"] = True
+    client.anti_promo = {"status": "pending", "held": True}
 
     result = await server.send_campaign(153)
 
-    assert "will send as soon as its anti-promo text is ready" in result
+    assert "queued" in result and "waits" in result
+
+
+async def test_send_reports_failed_generation(client: Client) -> None:
+    client.campaign["anti_promo"] = True
+    client.anti_promo = {"status": "failed", "held": True, "error": "bad key"}
+    result = await server.send_campaign(153)
+    assert "failed: bad key" in result and "will send" not in result
 
 
 async def test_send_with_ready_anti_promo_text(client: Client) -> None:
@@ -430,6 +511,13 @@ async def test_send_reports_listmonk_error(client: Client) -> None:
 
 
 # get_campaign: the text's real status, from the anti-promo endpoint
+
+
+async def test_get_campaign_exposes_time_for_schedule_verification(client: Client) -> None:
+    when = _future()
+    client.campaign.update(status="scheduled", send_at=when)
+    result = await server.get_campaign(153)
+    assert "Status: scheduled" in result and f"Saved send time: {when}" in result
 
 
 @pytest.mark.parametrize(

@@ -77,7 +77,9 @@ class ListmonkClient:
         endpoint: str,
         params: dict[str, Any] | None = None,
         json_data: dict[str, Any] | None = None,
-        retry_count: int = 0
+        retry_count: int = 0,
+        *,
+        retry: bool = True
     ) -> dict[str, Any]:
         """Make HTTP request with retry logic and error handling."""
         client = self._get_client()
@@ -94,7 +96,7 @@ class ListmonkClient:
             return await self._handle_response(response)
 
         except httpx.RequestError as e:
-            if retry_count < self.config.max_retries:
+            if retry and retry_count < self.config.max_retries:
                 await asyncio.sleep(2 ** retry_count)  # Exponential backoff
                 return await self._request(method, endpoint, params, json_data, retry_count + 1)
 
@@ -404,6 +406,9 @@ class ListmonkClient:
             data["anti_promo_ab"] = anti_promo_ab
         if send_at is not None:
             data["send_at"] = send_at
+            # A timeout can follow a committed reschedule. The tool reads
+            # the campaign back rather than replaying the update.
+            return await self._request("PUT", f"/api/campaigns/{campaign_id}", json_data=data, retry=False)
 
         return await self._request("PUT", f"/api/campaigns/{campaign_id}", json_data=data)
 
@@ -447,7 +452,7 @@ class ListmonkClient:
         read the campaign again for what was stored.
         """
         return await self._request(
-            "PUT", f"/api/campaigns/{campaign_id}/status", json_data={"status": "scheduled"}
+            "PUT", f"/api/campaigns/{campaign_id}/status", json_data={"status": "scheduled"}, retry=False
         )
 
     async def get_campaign_preview(self, campaign_id: int) -> dict[str, Any]:
