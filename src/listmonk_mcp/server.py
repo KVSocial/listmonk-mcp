@@ -626,6 +626,7 @@ async def get_campaign(campaign_id: int) -> str:
         campaign = result.get("data", {})
         body = campaign.get('body', 'No content')
         lists_str = ", ".join(str(lst.get("id")) for lst in campaign.get("lists", []))
+        anti_promo_line = await _anti_promo_line(client, campaign)
 
         return f"""Campaign ID: {campaign.get('id')}
 Name: {campaign.get('name')}
@@ -634,7 +635,7 @@ Status: {campaign.get('status')}
 Template ID: {campaign.get('template_id')}
 Lists: [{lists_str}]
 Content Type: {campaign.get('content_type', 'richtext')}
-Daily Limit: {_daily_limit_summary(campaign)}{_exclude_unengaged_line(campaign)}{_anti_promo_line(campaign)}
+Daily Limit: {_daily_limit_summary(campaign)}{_exclude_unengaged_line(campaign)}{anti_promo_line}
 
 Body:
 {body}"""
@@ -857,6 +858,41 @@ async def update_campaign(
     return await safe_execute_async(_update_campaign_logic)  # type: ignore[no-any-return]
 
 
+def _parse_time(value: Any) -> datetime | None:
+    """Parse a time from Listmonk, or return None."""
+    if not value or not isinstance(value, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else None
+
+
+def _iso(when: datetime) -> str:
+    """Format a time in UTC the way Listmonk reads it (RFC 3339)."""
+    return when.astimezone(UTC).isoformat().replace("+00:00", "Z")
+
+
+def _parse_send_at(send_at: str) -> datetime | str:
+    """Parse a requested send time, or return an error message."""
+    try:
+        when = datetime.fromisoformat(send_at.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return (
+            f"Error: send_at {send_at!r} is not an ISO 8601 time; use for example "
+            "'2026-12-25T10:00:00Z'."
+        )
+    if when.tzinfo is None:
+        return (
+            f"Error: send_at {send_at!r} has no timezone; add one, for example 'Z' for "
+            "UTC or '+05:45'."
+        )
+    if when <= datetime.now(UTC):
+        return f"Error: send_at {send_at!r} is in the past; Listmonk only schedules future times."
+    return when
+
+
 ANTI_PROMO_HOW = (
     "The text is written when the campaign is sent or scheduled, usually in 1 to 3 "
     "minutes. Until it is ready the campaign shows as 'scheduled' and waits, then "
@@ -878,8 +914,12 @@ def _anti_promo_error(
     return None
 
 
-def _anti_promo_line(campaign: dict[str, Any]) -> str:
-    """Return the "Anti-promo" line for a campaign, or "" if the server doesn't support it."""
+async def _anti_promo_line(client: Any, campaign: dict[str, Any]) -> str:
+    """Return the "Anti-promo" line for a campaign, or "" if the server doesn't support it.
+
+    Listmonk's single-campaign response has no text status (only the campaign
+    list fills anti_promo_status), so it is read from the anti-promo endpoint.
+    """
     if "anti_promo" not in campaign:
         return ""
     if not campaign.get("anti_promo"):
@@ -889,8 +929,53 @@ def _anti_promo_line(campaign: dict[str, Any]) -> str:
         if campaign.get("anti_promo_ab")
         else "every recipient gets the hidden text"
     )
-    status = campaign.get("anti_promo_status") or "not written yet"
-    return f"\nAnti-promo: on, {who}; text: {status}"
+    try:
+        result = await client.get_campaign_anti_promo(campaign.get("id"))
+        state = _anti_promo_state(result.get("data", {}) if isinstance(result, dict) else {})
+    except Exception as e:
+        state = f"status unavailable ({e})"
+    return f"\nAnti-promo: on, {who}; text: {state}"
+
+
+ANTI_PROMO_STATUS = {
+    "pending": "queued to be written",
+    "running": "being written",
+    "ready": "ready",
+    "failed": "failed",
+}
+
+
+def _anti_promo_state(data: dict[str, Any]) -> str:
+    """Describe the text's state from Listmonk's anti-promo endpoint response."""
+    status = data.get("status")
+    if not status:
+        text = "not written yet; it is written when the campaign is sent or scheduled"
+        if data.get("configured") is False:
+            text = "not written yet, and AI is not set up on this Listmonk server (no AI key), so it can't be"
+    else:
+        text = ANTI_PROMO_STATUS.get(status, status)
+        progress = data.get("progress") or {}
+        if status == "running":
+            step = progress.get("step")
+            if step:
+                text += f" ({step}"
+                if progress.get("total"):
+                    text += f", {progress.get('done', 0)} of {progress['total']} sentences"
+                text += ")"
+            if data.get("elapsed_seconds"):
+                text += f", {data['elapsed_seconds']} s so far"
+        if status == "failed":
+            if data.get("error"):
+                text += f": {data['error']}"
+            text += ". It is tried again when the campaign is sent or scheduled"
+        if data.get("stale"):
+            text += (
+                ", but out of date: the subject or body changed after it was written. "
+                "It is written again when the campaign is sent or scheduled"
+            )
+    if data.get("held"):
+        text += ". The campaign is scheduled and waits for this text before it sends"
+    return text
 
 
 def _anti_promo_outcome(
@@ -1108,16 +1193,31 @@ async def send_campaign(campaign_id: int) -> str:
     """
     async def _send_campaign_logic() -> str:
         client = get_client()
-        result = await client.send_campaign(campaign_id)
+        await client.send_campaign(campaign_id)
 
-        data = result.get("data", {}) if isinstance(result, dict) else {}
-        if data.get("anti_promo") and data.get("status") == "scheduled":
+        # The status response shows the requested status, not the stored one:
+        # Listmonk schedules a campaign that has a send time instead of sending it.
+        camp = (await client.get_campaign(campaign_id)).get("data", {})
+        status = camp.get("status")
+        if status in ("running", "finished"):
+            return f"Successfully sent campaign {campaign_id}"
+        if status != "scheduled":
+            return f"Campaign {campaign_id} was not sent: Listmonk reports it as {status}."
+
+        send_at = _parse_time(camp.get("send_at"))
+        if send_at and send_at > datetime.now(UTC) + timedelta(minutes=1):
+            return (
+                f"Campaign {campaign_id} was not sent now: it has a saved send time, "
+                f"{_iso(send_at)}, so Listmonk scheduled it for then. To send it sooner, "
+                "schedule it for a nearer time with schedule_campaign."
+            )
+        if camp.get("anti_promo"):
             return (
                 f"Campaign {campaign_id} will send as soon as its anti-promo text is "
                 "ready, usually in 1 to 3 minutes. It shows as 'scheduled' until then. "
                 "get_campaign_anti_promo shows its progress"
             )
-        return f"Successfully sent campaign {campaign_id}"
+        return f"Campaign {campaign_id} is scheduled to start now; Listmonk starts it within a minute."
 
     return await safe_execute_async(_send_campaign_logic)  # type: ignore[no-any-return]
 
@@ -1125,23 +1225,76 @@ async def send_campaign(campaign_id: int) -> str:
 @mcp.tool()
 async def schedule_campaign(campaign_id: int, send_at: str) -> str:
     """
-    Schedule a campaign for future delivery.
+    Schedule a draft, paused or scheduled campaign to send at a set time. A
+    scheduled campaign gets the new time.
 
     Args:
         campaign_id: ID of the campaign to schedule
-        send_at: ISO datetime string for when to send (e.g., '2024-12-25T10:00:00Z')
+        send_at: When to send, as an ISO 8601 time with a timezone, in the future
+            (e.g., '2026-12-25T10:00:00Z' or '2026-12-25T15:45:00+05:45')
     """
     async def _schedule_campaign_logic() -> str:
-        client = get_client()
-        result = await client.schedule_campaign(campaign_id, send_at)
+        when = _parse_send_at(send_at)
+        if isinstance(when, str):
+            return when
+        iso = _iso(when)
 
-        message = f"Successfully scheduled campaign {campaign_id} for {send_at}"
-        data = result.get("data", {}) if isinstance(result, dict) else {}
-        if data.get("anti_promo"):
-            message += (
-                ". Its anti-promo text is being written now; if it isn't ready at the "
-                "send time, the campaign waits for it"
+        client = get_client()
+        before = (await client.get_campaign(campaign_id)).get("data", {})
+        status = before.get("status")
+        if status not in ("draft", "paused", "scheduled"):
+            return (
+                f"Error: campaign {campaign_id} is {status}; only draft, paused or "
+                "scheduled campaigns can be scheduled."
             )
+
+        # Listmonk's status endpoint ignores send_at, so the time is saved with
+        # a campaign update first. The update keeps the campaign's other settings.
+        try:
+            saved = (await client.update_campaign(campaign_id, send_at=iso)).get("data", {})
+        except ListmonkAPIError as e:
+            return f"Error: the send time was not saved, so campaign {campaign_id} was not scheduled: {e}"
+        stored = _parse_time(saved.get("send_at"))
+        if stored != when:
+            return (
+                f"Error: Listmonk saved the send time as {saved.get('send_at')!r}, not "
+                f"{iso}, so campaign {campaign_id} was not scheduled. Check it with get_campaign."
+            )
+
+        if saved.get("status") != "scheduled":
+            try:
+                await client.schedule_campaign(campaign_id)
+            except ListmonkAPIError as e:
+                return (
+                    f"Error: the send time {iso} was saved, but campaign {campaign_id} could "
+                    f"not be scheduled: {e}. It is still {saved.get('status')}."
+                )
+
+        # Report what Listmonk stored, not what was asked for.
+        after = (await client.get_campaign(campaign_id)).get("data", {})
+        stored = _parse_time(after.get("send_at"))
+        if after.get("status") != "scheduled" or stored != when:
+            return (
+                f"Error: campaign {campaign_id} was not scheduled as asked: Listmonk reports "
+                f"it as {after.get('status')}, send time {after.get('send_at')!r}."
+            )
+
+        message = f"Successfully scheduled campaign {campaign_id} for {iso}"
+        old = _parse_time(before.get("send_at"))
+        if old and old != when:
+            message += f" (was {_iso(old)})"
+        if after.get("anti_promo"):
+            try:
+                ap = (await client.get_campaign_anti_promo(campaign_id)).get("data", {})
+            except ListmonkAPIError:
+                ap = {}
+            if ap.get("status") == "ready" and not ap.get("stale"):
+                message += ". Its anti-promo text is ready"
+            else:
+                message += (
+                    ". Its anti-promo text is being written now; if it isn't ready at the "
+                    "send time, the campaign waits for it"
+                )
         return message
 
     return await safe_execute_async(_schedule_campaign_logic)  # type: ignore[no-any-return]
@@ -1162,54 +1315,21 @@ async def get_campaign_anti_promo(campaign_id: int, include_text: bool = False) 
         client = get_client()
         result = await client.get_campaign_anti_promo(campaign_id)
         data = result.get("data", {}) if isinstance(result, dict) else {}
-        return _format_anti_promo(campaign_id, data, include_text)
+        status = None
+        if data.get("ab"):
+            try:
+                status = (await client.get_campaign(campaign_id)).get("data", {}).get("status")
+            except ListmonkAPIError:
+                pass
+        return _format_anti_promo(campaign_id, data, include_text, status)
 
     return await safe_execute_async(_get_anti_promo_logic)  # type: ignore[no-any-return]
 
 
-ANTI_PROMO_STATUS = {
-    "pending": "queued to be written",
-    "running": "being written",
-    "ready": "ready",
-    "failed": "failed",
-}
-
-
-def _format_anti_promo(campaign_id: int, data: dict[str, Any], include_text: bool) -> str:
-    lines = [f"Anti-promo text of campaign {campaign_id}"]
-    if data.get("configured") is False:
-        lines.append(
-            "AI is not set up on this Listmonk server (no AI key), so no text can be written."
-        )
-
-    status = data.get("status")
-    if not status:
-        lines.append(
-            "Status: not written yet. It is written when the campaign is sent or "
-            "scheduled with anti_promo on."
-        )
-    else:
-        text = f"Status: {ANTI_PROMO_STATUS.get(status, status)}"
-        progress = data.get("progress") or {}
-        if status == "running":
-            step = progress.get("step")
-            if step:
-                text += f" ({step}"
-                if progress.get("total"):
-                    text += f", {progress.get('done', 0)} of {progress['total']} sentences"
-                text += ")"
-            if data.get("elapsed_seconds"):
-                text += f", {data['elapsed_seconds']} s so far"
-        if status == "failed" and data.get("error"):
-            text += f": {data['error']}"
-        lines.append(text)
-    if data.get("stale"):
-        lines.append(
-            "The subject or body changed after the text was written; it is written "
-            "again when the campaign is sent or scheduled."
-        )
-    if data.get("held"):
-        lines.append("The campaign is scheduled and waits for this text before it sends.")
+def _format_anti_promo(
+    campaign_id: int, data: dict[str, Any], include_text: bool, campaign_status: str | None = None
+) -> str:
+    lines = [f"Anti-promo text of campaign {campaign_id}", f"Status: {_anti_promo_state(data)}"]
 
     stats = data.get("stats") or {}
     if stats:
@@ -1231,25 +1351,59 @@ def _format_anti_promo(campaign_id: int, data: dict[str, Any], include_text: boo
 
     halves = data.get("ab") or []
     if halves:
-        lines.append("A/B results:")
-        for h in sorted(halves, key=lambda x: not x.get("with_text")):
-            delivered = int(h.get("delivered") or 0)
-
-            def rate(n: Any, base: int = delivered) -> str:
-                return f"{int(n or 0):,}" + (f" ({int(n or 0) / base:.1%})" if base else "")
-
-            label = "With text" if h.get("with_text") else "Without text"
-            lines.append(
-                f"- {label}: {delivered:,} delivered, opens {rate(h.get('opens'))}, "
-                f"clicks {rate(h.get('clicks'))}, bounces {rate(h.get('bounces'))}, "
-                f"spam complaints {rate(h.get('complaints'))}"
-            )
+        lines.extend(_format_ab(halves, campaign_status))
 
     if include_text and data.get("html"):
         lines.append("")
         lines.append("Text:")
         lines.append(str(data["html"]))
     return "\n".join(lines)
+
+
+def _format_ab(halves: list[dict[str, Any]], campaign_status: str | None) -> list[str]:
+    """Format each A/B half's results.
+
+    Listmonk counts distinct subscribers per half: "delivered" from the email
+    provider's delivery events, opens, clicks, bounces, and spam complaints
+    (complaint bounces and spam reports). It does not record how many emails
+    each half was sent, so bounces have no rate. Opens, clicks and complaints
+    are shown as a share of delivered emails only when that is meaningful:
+    with no delivery events, or more of them than deliveries (some delivery
+    events missing), the raw count is shown instead.
+    """
+    lines = ["A/B results (distinct subscribers; rates are of delivered emails):"]
+    missing = False
+
+    def count(h: dict[str, Any], key: str) -> str:
+        nonlocal missing
+        n, base = int(h.get(key) or 0), int(h.get("delivered") or 0)
+        if base and n <= base:
+            return f"{n:,} ({n / base:.1%})"
+        if n:
+            missing = True
+        return f"{n:,}"
+
+    for h in sorted(halves, key=lambda x: not x.get("with_text")):
+        delivered = int(h.get("delivered") or 0)
+        label = "With text" if h.get("with_text") else "Without text"
+        lines.append(
+            f"- {label}: {delivered:,} delivered; opens {count(h, 'opens')}; clicks "
+            f"{count(h, 'clicks')}; spam complaints {count(h, 'complaints')}; "
+            f"bounces {int(h.get('bounces') or 0):,}"
+        )
+    lines.append(
+        "Bounces are a count, not a rate: Listmonk doesn't record how many emails "
+        "each half was sent."
+    )
+    if missing:
+        lines.append(
+            "Some counts have no rate: there are fewer delivery events than opens, "
+            "clicks or complaints, so some delivery events are missing (they come from "
+            "the email provider's webhook)."
+        )
+    if campaign_status in ("running", "paused", "scheduled"):
+        lines.append(f"The campaign is {campaign_status}, not finished, so these numbers will change.")
+    return lines
 
 
 # Campaign Resources

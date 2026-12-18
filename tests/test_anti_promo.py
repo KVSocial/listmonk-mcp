@@ -1,14 +1,25 @@
 """The Gmail anti-promo text (anti_promo, anti_promo_ab) on campaign tools."""
 
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
 
 import listmonk_mcp.server as server
+from listmonk_mcp.client import ListmonkAPIError, ListmonkClient
 
 
 class Client:
-    """Fake Listmonk client that records requests and stores campaign fields like Listmonk."""
+    """Fake Listmonk client that follows the real API contract (cmd/campaigns.go,
+    internal/core/campaigns.go, queries/campaigns.sql in KVSocial/listmonk):
+
+    - GET /api/campaigns/:id has no anti_promo_status (only the list query fills it).
+    - PUT /api/campaigns/:id merges onto the stored campaign, rejects past send
+      times, and keeps the anti-promo settings of a started campaign.
+    - PUT /api/campaigns/:id/status reads only "status". "running" on a campaign
+      with a send time stores "scheduled". It returns the campaign as it was
+      before, with only the status replaced.
+    """
 
     def __init__(self, supports: bool = True, started: bool = False) -> None:
         self.supports = supports
@@ -17,12 +28,20 @@ class Client:
             "id": 153,
             "status": "draft",
             "content_type": "richtext",
+            "lists": [{"id": 628, "name": "Test"}],
+            "attribs": {"utm": "x"},
+            "send_at": None,
             "anti_promo": False,
             "anti_promo_ab": False,
         }
         self.create_request: dict[str, Any] | None = None
         self.update_request: dict[str, Any] | None = None
-        self.anti_promo: dict[str, Any] = {}
+        self.update_requests: list[dict[str, Any]] = []
+        self.status_requests: list[str] = []
+        self.anti_promo: dict[str, Any] = {"configured": True}
+        self.ai_configured = True
+        self.fail_update: str | None = None
+        self.store_send_at: str | None = None  # a server that stores another time
 
     def _store(self, sent: dict[str, Any]) -> dict[str, Any]:
         if not self.supports:
@@ -52,18 +71,51 @@ class Client:
     async def get_campaign(self, campaign_id: int) -> dict[str, Any]:
         return {"data": dict(self.campaign)}
 
-    async def update_campaign(self, **kwargs: Any) -> dict[str, Any]:
-        self.update_request = kwargs
+    async def update_campaign(self, campaign_id: int, **kwargs: Any) -> dict[str, Any]:
+        self.update_request = {"campaign_id": campaign_id, **kwargs}
+        self.update_requests.append(self.update_request)
+        if self.fail_update:
+            raise ListmonkAPIError(self.fail_update, status_code=500)
+        if self.campaign["status"] not in ("draft", "paused", "scheduled"):
+            raise ListmonkAPIError("Cannot update a running or a finished campaign.", status_code=400)
+        send_at = kwargs.get("send_at")
+        if send_at is not None:
+            if datetime.fromisoformat(send_at.replace("Z", "+00:00")) <= datetime.now(UTC):
+                raise ListmonkAPIError("Invalid or past send_at date.", status_code=400)
+            self.campaign["send_at"] = self.store_send_at or send_at
         return {"data": self._store(kwargs)}
 
-    async def send_campaign(self, campaign_id: int) -> dict[str, Any]:
-        status = "scheduled" if self.campaign["anti_promo"] else "running"
-        return {"data": {**self.campaign, "status": status}}
+    def _text_ready(self) -> bool:
+        return self.anti_promo.get("status") == "ready" and not self.anti_promo.get("stale")
 
-    async def schedule_campaign(self, campaign_id: int, send_at: str) -> dict[str, Any]:
-        return {"data": {**self.campaign, "status": "scheduled"}}
+    async def schedule_campaign(self, campaign_id: int) -> dict[str, Any]:
+        self.status_requests.append("scheduled")
+        before = dict(self.campaign)
+        if before["status"] not in ("draft", "paused"):
+            raise ListmonkAPIError("Only draft campaigns can be scheduled.", status_code=400)
+        if not before["send_at"]:
+            raise ListmonkAPIError("A send_at date is needed to schedule the campaign.", status_code=400)
+        if before["anti_promo"] and not self._text_ready() and not self.ai_configured:
+            raise ListmonkAPIError("AI is not configured.", status_code=400)
+        self.campaign["status"] = "scheduled"
+        return {"data": {**before, "status": "scheduled"}}
+
+    async def send_campaign(self, campaign_id: int) -> dict[str, Any]:
+        self.status_requests.append("running")
+        before = dict(self.campaign)
+        if before["status"] not in ("draft", "paused"):
+            raise ListmonkAPIError("Only paused and draft campaigns can be started.", status_code=400)
+        if before["anti_promo"] and not self._text_ready() and not before["send_at"]:
+            # Started before its text is ready: scheduled for now.
+            self.campaign["send_at"] = datetime.now(UTC).isoformat()
+            self.campaign["status"] = "scheduled"
+            return {"data": {**before, "status": "scheduled"}}
+        self.campaign["status"] = "scheduled" if before["send_at"] else "running"
+        return {"data": {**before, "status": "running"}}
 
     async def get_campaign_anti_promo(self, campaign_id: int) -> dict[str, Any]:
+        if isinstance(self.anti_promo, Exception):
+            raise self.anti_promo
         return {"data": self.anti_promo}
 
 
@@ -196,28 +248,236 @@ async def test_update_reports_started_campaign_kept_settings(monkeypatch: pytest
     assert "kept the anti-promo settings because the campaign has already started" in result
 
 
-async def test_send_says_campaign_waits_for_text(client: Client) -> None:
-    assert await server.send_campaign(153) == "Successfully sent campaign 153"
+def _future(hours: int = 24) -> str:
+    when = datetime.now(UTC).replace(microsecond=0) + timedelta(hours=hours)
+    return when.isoformat().replace("+00:00", "Z")
 
+
+# Scheduling (send_at is saved with a campaign update; the status endpoint ignores it)
+
+
+async def test_schedule_fresh_draft(client: Client) -> None:
+    when = _future()
+
+    result = await server.schedule_campaign(153, when)
+
+    assert result == f"Successfully scheduled campaign 153 for {when}"
+    assert client.update_request is not None
+    assert client.update_request["send_at"] == when
+    assert client.status_requests == ["scheduled"]
+    assert client.campaign["status"] == "scheduled"
+    assert client.campaign["send_at"] == when
+
+
+async def test_schedule_replaces_existing_time(client: Client) -> None:
+    old, new = _future(8), _future(15)
+    client.campaign.update(status="scheduled", send_at=old)
+
+    result = await server.schedule_campaign(153, new)
+
+    assert result == f"Successfully scheduled campaign 153 for {new} (was {old})"
+    assert client.campaign["send_at"] == new
+    # Already scheduled: the new time is enough, no status change.
+    assert client.status_requests == []
+
+
+async def test_schedule_accepts_other_timezones(client: Client) -> None:
+    when = datetime.now(UTC).replace(microsecond=0) + timedelta(days=1)
+    local = when.astimezone(datetime.now(UTC).astimezone().tzinfo).isoformat()
+
+    result = await server.schedule_campaign(153, local)
+
+    assert result.startswith("Successfully scheduled campaign 153 for ")
+    assert client.campaign["send_at"] == when.isoformat().replace("+00:00", "Z")
+
+
+@pytest.mark.parametrize(
+    ("send_at", "error"),
+    [
+        ("next tuesday", "is not an ISO 8601 time"),
+        ("2030-01-01T10:00:00", "has no timezone"),
+        ("2020-01-01T10:00:00Z", "is in the past"),
+    ],
+)
+async def test_schedule_rejects_bad_times(client: Client, send_at: str, error: str) -> None:
+    result = await server.schedule_campaign(153, send_at)
+
+    assert result.startswith("Error: send_at") and error in result
+    assert client.update_requests == [] and client.status_requests == []
+
+
+async def test_schedule_reports_failed_save(client: Client) -> None:
+    client.fail_update = "database is down"
+
+    result = await server.schedule_campaign(153, _future())
+
+    assert result.startswith("Error: the send time was not saved, so campaign 153 was not scheduled")
+    assert client.status_requests == []
+    assert client.campaign["status"] == "draft"
+
+
+async def test_schedule_reports_different_stored_time(client: Client) -> None:
+    client.store_send_at = _future(8)
+
+    result = await server.schedule_campaign(153, _future(15))
+
+    assert result.startswith("Error: Listmonk saved the send time as")
+    assert "was not scheduled" in result
+    assert client.status_requests == []
+
+
+async def test_schedule_reports_failed_status_change(client: Client) -> None:
     client.campaign["anti_promo"] = True
-    result = await server.send_campaign(153)
-    assert "will send as soon as its anti-promo text is ready" in result
+    client.ai_configured = False
+    when = _future()
 
-    result = await server.schedule_campaign(153, "2026-12-25T10:00:00Z")
+    result = await server.schedule_campaign(153, when)
+
+    assert result.startswith(f"Error: the send time {when} was saved, but campaign 153 could not be scheduled")
+    assert "AI is not configured" in result
+    assert result.endswith("It is still draft.")
+
+
+async def test_schedule_rejects_running_campaign(client: Client) -> None:
+    client.campaign["status"] = "running"
+
+    result = await server.schedule_campaign(153, _future())
+
+    assert result.startswith("Error: campaign 153 is running")
+    assert client.update_requests == []
+
+
+async def test_schedule_with_anti_promo(client: Client) -> None:
+    client.campaign["anti_promo"] = True
+
+    result = await server.schedule_campaign(153, _future())
     assert "anti-promo text is being written now" in result
 
+    client.campaign.update(status="draft")
+    client.anti_promo = {"configured": True, "status": "ready", "stale": False}
+    result = await server.schedule_campaign(153, _future(30))
+    assert result.endswith("Its anti-promo text is ready")
 
-async def test_get_campaign_shows_setting(client: Client) -> None:
-    client.campaign.update(
-        name="Webinar", subject="Hi", lists=[], anti_promo=True, anti_promo_ab=True,
-        anti_promo_status="running",
-    )
+
+async def test_schedule_keeps_campaign_settings(client: Client) -> None:
+    await server.schedule_campaign(153, _future())
+
+    assert client.update_request is not None
+    assert set(client.update_request) == {"campaign_id", "send_at"}
+    assert client.campaign["anti_promo"] is False
+    assert client.campaign["lists"] == [{"id": 628, "name": "Test"}]
+
+
+async def test_client_update_sends_back_lists_and_attribs(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[tuple[str, str, object]] = []
+    stored = {"id": 9, "lists": [{"id": 4}, {"id": 5}], "attribs": {"utm": "x"}}
+
+    async def fake_request(self: object, method: str, endpoint: str, params: object = None,
+                           json_data: object = None) -> dict[str, object]:
+        calls.append((method, endpoint, json_data))
+        return {"data": stored}
+
+    monkeypatch.setattr(ListmonkClient, "_request", fake_request)
+    c = ListmonkClient.__new__(ListmonkClient)
+
+    await c.update_campaign(9, send_at="2030-01-01T10:00:00Z")
+    await c.schedule_campaign(9)
+
+    assert calls[1] == ("PUT", "/api/campaigns/9",
+                        {"lists": [4, 5], "attribs": {"utm": "x"}, "send_at": "2030-01-01T10:00:00Z"})
+    assert calls[2] == ("PUT", "/api/campaigns/9/status", {"status": "scheduled"})
+
+
+# Sending: the MCP reports what Listmonk stored, not what was asked for
+
+
+async def test_send_now(client: Client) -> None:
+    assert await server.send_campaign(153) == "Successfully sent campaign 153"
+    assert client.campaign["status"] == "running"
+
+
+async def test_send_with_saved_send_time_reports_schedule(client: Client) -> None:
+    when = _future(8)
+    client.campaign["send_at"] = when
+
+    result = await server.send_campaign(153)
+
+    assert result.startswith(f"Campaign 153 was not sent now: it has a saved send time, {when}")
+    assert client.campaign["status"] == "scheduled"
+
+
+async def test_send_waits_for_anti_promo_text(client: Client) -> None:
+    client.campaign["anti_promo"] = True
+
+    result = await server.send_campaign(153)
+
+    assert "will send as soon as its anti-promo text is ready" in result
+
+
+async def test_send_with_ready_anti_promo_text(client: Client) -> None:
+    client.campaign["anti_promo"] = True
+    client.anti_promo = {"configured": True, "status": "ready", "stale": False}
+
+    assert await server.send_campaign(153) == "Successfully sent campaign 153"
+
+
+async def test_send_reports_listmonk_error(client: Client) -> None:
+    client.campaign["status"] = "finished"
+
+    result = await server.send_campaign(153)
+
+    assert result.startswith("Error:") and "can be started" in result
+
+
+# get_campaign: the text's real status, from the anti-promo endpoint
+
+
+@pytest.mark.parametrize(
+    ("anti_promo", "want"),
+    [
+        ({"configured": True}, "text: not written yet; it is written when the campaign is sent or scheduled"),
+        ({"configured": False}, "AI is not set up on this Listmonk server"),
+        ({"configured": True, "status": "pending"}, "text: queued to be written"),
+        ({"configured": True, "status": "running", "progress": {"step": "writing"}}, "text: being written (writing)"),
+        ({"configured": True, "status": "ready", "stale": False}, "text: ready\n"),
+        ({"configured": True, "status": "failed", "error": "bad key"}, "text: failed: bad key. It is tried again"),
+        ({"configured": True, "status": "ready", "stale": True}, "text: ready, but out of date"),
+        ({"configured": True, "status": "running", "held": True}, "waits for this text before it sends"),
+    ],
+)
+async def test_get_campaign_shows_text_status(client: Client, anti_promo: dict[str, Any], want: str) -> None:
+    client.campaign.update(name="Webinar", subject="Hi", anti_promo=True, anti_promo_ab=True)
+    client.anti_promo = anti_promo
 
     result = await server.get_campaign(153)
-    assert "Anti-promo: on, A/B test, half the recipients get the hidden text; text: running" in result
+
+    assert "Anti-promo: on, A/B test, half the recipients get the hidden text; " in result
+    assert want in result
+
+
+async def test_get_campaign_status_unavailable(client: Client) -> None:
+    client.campaign["anti_promo"] = True
+    client.anti_promo = ListmonkAPIError("HTTP 404", status_code=404)  # type: ignore[assignment]
+
+    result = await server.get_campaign(153)
+
+    assert "text: status unavailable (HTTP 404)" in result
+    assert "not written yet" not in result
+
+
+async def test_get_campaign_off_and_unsupported(client: Client) -> None:
+    assert "Anti-promo: off" in await server.get_campaign(153)
+
+    for key in ("anti_promo", "anti_promo_ab"):
+        del client.campaign[key]
+    assert "Anti-promo" not in await server.get_campaign(153)
+
+
+# get_campaign_anti_promo
 
 
 async def test_get_campaign_anti_promo_formats_status_stats_and_halves(client: Client) -> None:
+    client.campaign["status"] = "finished"
     client.anti_promo = {
         "configured": True,
         "status": "ready",
@@ -243,10 +503,53 @@ async def test_get_campaign_anti_promo_formats_status_stats_and_halves(client: C
     with_i = next(i for i, line in enumerate(lines) if line.startswith("- With text"))
     without_i = next(i for i, line in enumerate(lines) if line.startswith("- Without text"))
     assert with_i < without_i
-    assert "opens 8 (80.0%)" in lines[with_i]
+    assert lines[with_i] == (
+        "- With text: 10 delivered; opens 8 (80.0%); clicks 2 (20.0%); "
+        "spam complaints 0 (0.0%); bounces 0"
+    )
+    assert "Bounces are a count, not a rate" in result
+    assert "will change" not in result
     assert "Hidden essay" not in result
 
     assert "<p>Hidden essay</p>" in await server.get_campaign_anti_promo(204, include_text=True)
+
+
+@pytest.mark.parametrize(
+    ("half", "want", "note"),
+    [
+        # Zero deliveries: no rates at all.
+        ({"delivered": 0, "opens": 0, "clicks": 0, "bounces": 0, "complaints": 0},
+         "0 delivered; opens 0; clicks 0; spam complaints 0; bounces 0", False),
+        # More bounces than deliveries: a count, never "200%".
+        ({"delivered": 1, "opens": 1, "clicks": 0, "bounces": 2, "complaints": 0},
+         "1 delivered; opens 1 (100.0%); clicks 0 (0.0%); spam complaints 0 (0.0%); bounces 2", False),
+        # Missing delivery events: more opens than deliveries.
+        ({"delivered": 3, "opens": 7, "clicks": 1, "bounces": 0, "complaints": 0},
+         "3 delivered; opens 7; clicks 1 (33.3%)", True),
+        ({"delivered": 0, "opens": 4, "clicks": 0, "bounces": 1, "complaints": 0},
+         "0 delivered; opens 4; clicks 0; spam complaints 0; bounces 1", True),
+    ],
+)
+async def test_ab_rates(client: Client, half: dict[str, Any], want: str, note: bool) -> None:
+    client.campaign["status"] = "finished"
+    client.anti_promo = {"configured": True, "status": "ready", "ab": [{"with_text": True, **half}]}
+
+    result = await server.get_campaign_anti_promo(153)
+
+    assert "%)" not in result.split("bounces")[-1].splitlines()[0]
+    assert want in result
+    assert ("some delivery events are missing" in result) is note
+
+
+async def test_ab_partially_sent(client: Client) -> None:
+    client.campaign["status"] = "running"
+    client.anti_promo = {"configured": True, "status": "ready", "ab": [
+        {"with_text": True, "delivered": 5, "opens": 1, "clicks": 0, "bounces": 0, "complaints": 0},
+    ]}
+
+    result = await server.get_campaign_anti_promo(153)
+
+    assert "The campaign is running, not finished, so these numbers will change." in result
 
 
 async def test_get_campaign_anti_promo_before_and_during_writing(client: Client) -> None:

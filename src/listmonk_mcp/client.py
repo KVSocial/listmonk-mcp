@@ -369,21 +369,23 @@ class ListmonkClient:
         daily_limit: int | None = None,
         exclude_unengaged: int | None = None,
         anti_promo: bool | None = None,
-        anti_promo_ab: bool | None = None
+        anti_promo_ab: bool | None = None,
+        send_at: str | None = None
     ) -> dict[str, Any]:
         """Update an existing campaign.
 
-        If lists is not provided, fetches the current campaign's lists to preserve them.
-        Fields left as None are not sent, so Listmonk keeps their current values.
+        Listmonk merges the request onto the stored campaign, except for lists
+        and attribs: it replaces lists with the request's (none when left out)
+        and clears attribs when they are left out. So both are read from the
+        current campaign and sent back unless lists is given. Other fields left
+        as None are not sent, so Listmonk keeps their current values.
+        Attachments are kept when "media" is left out.
         """
-        # If lists not provided, fetch current campaign to get existing lists
+        current = (await self.get_campaign(campaign_id)).get("data", {})
         if lists is None:
-            current = await self.get_campaign(campaign_id)
-            campaign_data = current.get("data", {})
-            current_lists = campaign_data.get("lists", [])
-            lists = [lst.get("id") for lst in current_lists if lst.get("id")]
+            lists = [lst.get("id") for lst in current.get("lists", []) if lst.get("id")]
 
-        data: dict[str, Any] = {"lists": lists}
+        data: dict[str, Any] = {"lists": lists, "attribs": current.get("attribs") or {}}
         if name is not None:
             data["name"] = name
         if subject is not None:
@@ -400,6 +402,8 @@ class ListmonkClient:
             data["anti_promo"] = anti_promo
         if anti_promo_ab is not None:
             data["anti_promo_ab"] = anti_promo_ab
+        if send_at is not None:
+            data["send_at"] = send_at
 
         return await self._request("PUT", f"/api/campaigns/{campaign_id}", json_data=data)
 
@@ -434,10 +438,17 @@ class ListmonkClient:
         """Send a campaign immediately."""
         return await self._request("PUT", f"/api/campaigns/{campaign_id}/status", json_data={"status": "running"})
 
-    async def schedule_campaign(self, campaign_id: int, send_at: str) -> dict[str, Any]:
-        """Schedule a campaign for future delivery."""
-        data = {"status": "scheduled", "send_at": send_at}
-        return await self._request("PUT", f"/api/campaigns/{campaign_id}/status", json_data=data)
+    async def schedule_campaign(self, campaign_id: int) -> dict[str, Any]:
+        """Set a campaign's status to scheduled.
+
+        Listmonk's status endpoint reads only the status, so the send time must
+        be saved first with update_campaign(send_at=...). Its response is the
+        campaign as it was before the change, with only the status replaced:
+        read the campaign again for what was stored.
+        """
+        return await self._request(
+            "PUT", f"/api/campaigns/{campaign_id}/status", json_data={"status": "scheduled"}
+        )
 
     async def get_campaign_preview(self, campaign_id: int) -> dict[str, Any]:
         """Get campaign HTML preview."""
