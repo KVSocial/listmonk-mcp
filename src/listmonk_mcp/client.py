@@ -329,7 +329,9 @@ class ListmonkClient:
         template_id: int | None = None,
         tags: list[str] | None = None,
         daily_limit: int | None = None,
-        exclude_unengaged: int | None = None
+        exclude_unengaged: int | None = None,
+        anti_promo: bool | None = None,
+        anti_promo_ab: bool | None = None
     ) -> dict[str, Any]:
         """Create a new campaign."""
         data: dict[str, Any] = {
@@ -349,6 +351,10 @@ class ListmonkClient:
             data["daily_limit"] = daily_limit
         if exclude_unengaged is not None:
             data["exclude_unengaged"] = exclude_unengaged
+        if anti_promo is not None:
+            data["anti_promo"] = anti_promo
+        if anti_promo_ab is not None:
+            data["anti_promo_ab"] = anti_promo_ab
 
         return await self._request("POST", "/api/campaigns", json_data=data)
 
@@ -361,7 +367,9 @@ class ListmonkClient:
         body: str | None = None,
         tags: list[str] | None = None,
         daily_limit: int | None = None,
-        exclude_unengaged: int | None = None
+        exclude_unengaged: int | None = None,
+        anti_promo: bool | None = None,
+        anti_promo_ab: bool | None = None
     ) -> dict[str, Any]:
         """Update an existing campaign.
 
@@ -388,8 +396,20 @@ class ListmonkClient:
             data["daily_limit"] = daily_limit
         if exclude_unengaged is not None:
             data["exclude_unengaged"] = exclude_unengaged
+        if anti_promo is not None:
+            data["anti_promo"] = anti_promo
+        if anti_promo_ab is not None:
+            data["anti_promo_ab"] = anti_promo_ab
 
         return await self._request("PUT", f"/api/campaigns/{campaign_id}", json_data=data)
+
+    async def get_campaign_anti_promo(self, campaign_id: int) -> dict[str, Any]:
+        """Get a campaign's Gmail anti-promo text: its status, stats and, for a
+        started A/B test, the results of each half.
+
+        Requires the KVSocial Listmonk fork v6.2.0-kvs.12 or later.
+        """
+        return await self._request("GET", f"/api/campaigns/{campaign_id}/anti-promo")
 
     async def get_recipient_estimate(
         self, list_ids: list[int], campaign_type: str = "regular", exclude_unengaged: int = 0

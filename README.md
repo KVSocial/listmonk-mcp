@@ -25,7 +25,7 @@ This server will bridge the MCP protocol with Listmonk's REST API, providing a s
 ## Features
 
 - **Complete Listmonk API Coverage**: All major Listmonk operations supported
-- **30 MCP Tools**: Comprehensive subscriber, list, campaign, and template management
+- **32 MCP Tools**: Comprehensive subscriber, list, campaign, and template management
 - **MCP Resources**: Easy access to subscriber, list, campaign, and template data
 - **Async Operations**: Built with modern async/await patterns
 - **Type Safety**: Full Pydantic model validation
@@ -247,6 +247,41 @@ filtered. `0` turns it off, which is the default.
   bases the "days to send" figure on the remaining recipients.
 - `get_campaign` shows the setting, and `get_campaigns` marks campaigns that
   use it with "Skips unengaged (last N)".
+- On a Listmonk server without the feature, the tools warn that the setting
+  was not confirmed rather than reporting success.
+
+## Gmail Anti-Promo Text (experimental)
+
+This needs KVSocial Listmonk `v6.2.0-kvs.12` or later
+([KVSocial/listmonk#14](https://github.com/KVSocial/listmonk/pull/14)) with an
+AI key set on the server.
+
+With `anti_promo=true`, an AI writes about 3,000 words on the email's topics,
+free of spam-trigger words, and adds them to the email hidden, to keep it out of
+Gmail's Promotions tab. In tests it moved soft-promotional emails (webinar
+invites, product notes) to Primary or Updates, but did not help hard-sell
+emails. Google's sender guidelines advise against hidden content, so it can
+hurt sender reputation: the tools describe it as experimental, and it is off
+unless asked for.
+
+- `create_campaign(..., anti_promo=True)` turns it on **as an A/B test**: only
+  half the recipients get the text, so the halves can be compared. Pass
+  `anti_promo_ab=False` to give every recipient the text.
+- `update_campaign(campaign_id, anti_promo=True/False, anti_promo_ab=...)`
+  changes it. Turning it on starts an A/B test unless `anti_promo_ab=False` is
+  given; leaving both out keeps the current settings. They can only change
+  before the campaign starts sending.
+- HTML campaigns only (richtext, html, markdown); plain-text campaigns are
+  rejected, and so is `anti_promo_ab` without the text.
+- The text is written when the campaign is sent or scheduled, usually in 1 to
+  3 minutes. Until it is ready the campaign shows as "scheduled" and waits, then
+  sends by itself. `send_campaign` and `schedule_campaign` say so.
+- `get_campaign_anti_promo(campaign_id, include_text=False)` shows whether the
+  text is ready, its stats (words, rewritten sentences, words cut for length)
+  and, once an A/B test is sending, each half's deliveries, opens, clicks,
+  bounces and spam complaints.
+- `get_campaign` shows the setting and the text's status, and `get_campaigns`
+  marks campaigns that use it with "Anti-promo" or "Anti-promo (A/B)".
 - On a Listmonk server without the feature, the tools warn that the setting
   was not confirmed rather than reporting success.
 

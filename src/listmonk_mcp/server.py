@@ -602,6 +602,8 @@ async def get_campaigns(
             exclude_n = int(c.get("exclude_unengaged") or 0)
             if exclude_n > 0:
                 item += f" | Skips unengaged (last {exclude_n})"
+            if c.get("anti_promo"):
+                item += " | Anti-promo (A/B)" if c.get("anti_promo_ab") else " | Anti-promo"
             campaign_items.append(item)
 
         return f"Found {total} campaigns (showing {len(campaigns)}):\n" + "\n".join(campaign_items)
@@ -632,7 +634,7 @@ Status: {campaign.get('status')}
 Template ID: {campaign.get('template_id')}
 Lists: [{lists_str}]
 Content Type: {campaign.get('content_type', 'richtext')}
-Daily Limit: {_daily_limit_summary(campaign)}{_exclude_unengaged_line(campaign)}
+Daily Limit: {_daily_limit_summary(campaign)}{_exclude_unengaged_line(campaign)}{_anti_promo_line(campaign)}
 
 Body:
 {body}"""
@@ -651,7 +653,9 @@ async def create_campaign(
     template_id: int | None = None,
     tags: list[str] | None = None,
     daily_limit: int = 0,
-    exclude_unengaged: int = 0
+    exclude_unengaged: int = 0,
+    anti_promo: bool = False,
+    anti_promo_ab: bool | None = None
 ) -> str:
     """
     Create a new email campaign.
@@ -672,6 +676,20 @@ async def create_campaign(
             campaigns more than 48 hours ago and have not opened or clicked anything
             since the oldest of those. Subscribers with fewer deliveries are kept.
             Regular campaigns only.
+        anti_promo: Add the Gmail anti-promo hidden text (default off). EXPERIMENTAL.
+            An AI writes about 3,000 words on the email's topics, free of spam-trigger
+            words, and adds them to the email hidden, to keep it out of Gmail's
+            Promotions tab. In tests it moved soft-promotional emails (webinar
+            invites, product notes) to Primary or Updates, but it did not help
+            hard-sell emails (discounts, deadlines, "last chance"). Google's sender
+            guidelines advise against hidden content, so it can hurt sender
+            reputation: turn it on only when the user asks for it, and keep the A/B
+            test on. HTML campaigns only (not plain). Needs the KVSocial Listmonk
+            fork v6.2.0-kvs.12 or later with an AI key.
+        anti_promo_ab: With anti_promo, give the text to only half the recipients so
+            the halves can be compared (get_campaign_anti_promo shows each half's
+            results). On by default whenever anti_promo is turned on; set it to
+            false to give every recipient the text.
     """
     async def _create_campaign_logic() -> str:
         client = get_client()
@@ -687,6 +705,12 @@ async def create_campaign(
         exclude_error = _exclude_unengaged_error(exclude_unengaged, type)
         if exclude_error:
             return exclude_error
+        anti_promo_error = _anti_promo_error(anti_promo, anti_promo_ab, content_type)
+        if anti_promo_error:
+            return anti_promo_error
+        # While the feature is being tested, turning it on runs an A/B test
+        # unless the caller asks for every recipient to get the text.
+        ab = anti_promo_ab if anti_promo_ab is not None else anti_promo
 
         # Resolve each ID before creating anything so a stale or mistyped ID
         # cannot silently produce a campaign with the wrong audience.
@@ -708,7 +732,9 @@ async def create_campaign(
             template_id=template_id,
             tags=tags or [],
             daily_limit=daily_limit,
-            exclude_unengaged=exclude_unengaged or None
+            exclude_unengaged=exclude_unengaged or None,
+            anti_promo=anti_promo or None,
+            anti_promo_ab=ab or None
         )
 
         campaign_data = result.get("data", {})
@@ -729,6 +755,8 @@ async def create_campaign(
             message += f". Daily limit: {daily_limit:,}/day"
         if exclude_unengaged:
             message += _exclude_unengaged_outcome(campaign_data, exclude_unengaged)
+        if anti_promo:
+            message += _anti_promo_outcome(campaign_data, True, ab)
         return message
 
     return await safe_execute_async(_create_campaign_logic)  # type: ignore[no-any-return]
@@ -743,7 +771,9 @@ async def update_campaign(
     body: str | None = None,
     tags: list[str] | None = None,
     daily_limit: int | None = None,
-    exclude_unengaged: int | None = None
+    exclude_unengaged: int | None = None,
+    anti_promo: bool | None = None,
+    anti_promo_ab: bool | None = None
 ) -> str:
     """
     Update an existing campaign.
@@ -765,6 +795,23 @@ async def update_campaign(
             how many recent campaigns to check. Leave this out to keep the current
             setting. It can only change before a campaign starts sending; after
             that Listmonk keeps the value the campaign started with.
+        anti_promo: Turn the Gmail anti-promo hidden text on (true) or off (false).
+            Leave this out to keep the current setting. EXPERIMENTAL.
+            An AI writes about 3,000 words on the email's topics, free of spam-trigger
+            words, and adds them to the email hidden, to keep it out of Gmail's
+            Promotions tab. In tests it moved soft-promotional emails (webinar
+            invites, product notes) to Primary or Updates, but it did not help
+            hard-sell emails (discounts, deadlines, "last chance"). Google's sender
+            guidelines advise against hidden content, so it can hurt sender
+            reputation: turn it on only when the user asks for it, and keep the A/B
+            test on. HTML campaigns only (not plain). Needs the KVSocial Listmonk
+            fork v6.2.0-kvs.12 or later with an AI key.
+            It can only change before the campaign starts sending.
+        anti_promo_ab: With anti_promo, give the text to only half the recipients so
+            the halves can be compared (get_campaign_anti_promo shows each half's
+            results). On by default whenever anti_promo is turned on; set it to
+            false to give every recipient the text. Leave this
+            out to keep the current setting.
     """
     async def _update_campaign_logic() -> str:
         if daily_limit is not None and daily_limit < 0:
@@ -772,7 +819,20 @@ async def update_campaign(
         exclude_error = _exclude_unengaged_error(exclude_unengaged)
         if exclude_error:
             return exclude_error
+        if anti_promo is False and anti_promo_ab:
+            return _anti_promo_error(anti_promo, anti_promo_ab) or ""
         client = get_client()
+
+        ab = anti_promo_ab
+        if anti_promo or (anti_promo is None and anti_promo_ab):
+            current = (await client.get_campaign(campaign_id)).get("data", {})
+            on = anti_promo if anti_promo is not None else bool(current.get("anti_promo"))
+            anti_promo_error = _anti_promo_error(on, anti_promo_ab, current.get("content_type"))
+            if anti_promo_error:
+                return anti_promo_error
+            # Turning the text on runs an A/B test unless the caller says otherwise.
+            if anti_promo and ab is None and not current.get("anti_promo"):
+                ab = True
         result = await client.update_campaign(
             campaign_id=campaign_id,
             name=name,
@@ -781,16 +841,84 @@ async def update_campaign(
             body=body,
             tags=tags,
             daily_limit=daily_limit,
-            exclude_unengaged=exclude_unengaged
+            exclude_unengaged=exclude_unengaged,
+            anti_promo=anti_promo,
+            anti_promo_ab=ab
         )
 
         message = f"Successfully updated campaign {campaign_id}"
+        data = result.get("data", {}) if isinstance(result, dict) else {}
         if exclude_unengaged is not None:
-            data = result.get("data", {}) if isinstance(result, dict) else {}
             message += _exclude_unengaged_outcome(data, exclude_unengaged)
+        if anti_promo is not None or ab is not None:
+            message += _anti_promo_outcome(data, anti_promo, ab)
         return message
 
     return await safe_execute_async(_update_campaign_logic)  # type: ignore[no-any-return]
+
+
+ANTI_PROMO_HOW = (
+    "The text is written when the campaign is sent or scheduled, usually in 1 to 3 "
+    "minutes. Until it is ready the campaign shows as 'scheduled' and waits, then "
+    "sends by itself. get_campaign_anti_promo shows its progress"
+)
+
+
+def _anti_promo_error(
+    anti_promo: bool | None, anti_promo_ab: bool | None, content_type: str | None = None
+) -> str | None:
+    """Check anti-promo settings the way Listmonk applies them."""
+    if anti_promo_ab and not anti_promo:
+        return "Error: anti_promo_ab (the A/B test) only applies when anti_promo is on."
+    if anti_promo and content_type == "plain":
+        return (
+            "Error: the anti-promo text only works with HTML campaigns (richtext, html "
+            "or markdown), not plain text."
+        )
+    return None
+
+
+def _anti_promo_line(campaign: dict[str, Any]) -> str:
+    """Return the "Anti-promo" line for a campaign, or "" if the server doesn't support it."""
+    if "anti_promo" not in campaign:
+        return ""
+    if not campaign.get("anti_promo"):
+        return "\nAnti-promo: off"
+    who = (
+        "A/B test, half the recipients get the hidden text"
+        if campaign.get("anti_promo_ab")
+        else "every recipient gets the hidden text"
+    )
+    status = campaign.get("anti_promo_status") or "not written yet"
+    return f"\nAnti-promo: on, {who}; text: {status}"
+
+
+def _anti_promo_outcome(
+    campaign: dict[str, Any], anti_promo: bool | None, anti_promo_ab: bool | None
+) -> str:
+    """Describe what Listmonk stored for the anti-promo settings after a create or update."""
+    if "anti_promo" not in campaign:
+        return (
+            ". Warning: this Listmonk server did not confirm anti_promo; it needs the "
+            "KVSocial fork v6.2.0-kvs.12 or later, so the setting may not have been saved"
+        )
+    on = bool(campaign.get("anti_promo"))
+    ab = bool(campaign.get("anti_promo_ab"))
+    if (anti_promo is not None and on != anti_promo) or (
+        on and anti_promo_ab is not None and ab != anti_promo_ab
+    ):
+        return (
+            ". Note: Listmonk kept the anti-promo settings because the campaign has "
+            "already started sending"
+        )
+    if not on:
+        return ". Anti-promo text is off"
+    who = (
+        "as an A/B test: half the recipients get it, so the halves can be compared"
+        if ab
+        else "for every recipient (no A/B test)"
+    )
+    return f". Hidden anti-promo text is on, {who}. {ANTI_PROMO_HOW}"
 
 
 MAX_EXCLUDE_UNENGAGED = 10
@@ -980,8 +1108,15 @@ async def send_campaign(campaign_id: int) -> str:
     """
     async def _send_campaign_logic() -> str:
         client = get_client()
-        await client.send_campaign(campaign_id)
+        result = await client.send_campaign(campaign_id)
 
+        data = result.get("data", {}) if isinstance(result, dict) else {}
+        if data.get("anti_promo") and data.get("status") == "scheduled":
+            return (
+                f"Campaign {campaign_id} will send as soon as its anti-promo text is "
+                "ready, usually in 1 to 3 minutes. It shows as 'scheduled' until then. "
+                "get_campaign_anti_promo shows its progress"
+            )
         return f"Successfully sent campaign {campaign_id}"
 
     return await safe_execute_async(_send_campaign_logic)  # type: ignore[no-any-return]
@@ -998,11 +1133,123 @@ async def schedule_campaign(campaign_id: int, send_at: str) -> str:
     """
     async def _schedule_campaign_logic() -> str:
         client = get_client()
-        await client.schedule_campaign(campaign_id, send_at)
+        result = await client.schedule_campaign(campaign_id, send_at)
 
-        return f"Successfully scheduled campaign {campaign_id} for {send_at}"
+        message = f"Successfully scheduled campaign {campaign_id} for {send_at}"
+        data = result.get("data", {}) if isinstance(result, dict) else {}
+        if data.get("anti_promo"):
+            message += (
+                ". Its anti-promo text is being written now; if it isn't ready at the "
+                "send time, the campaign waits for it"
+            )
+        return message
 
     return await safe_execute_async(_schedule_campaign_logic)  # type: ignore[no-any-return]
+
+
+@mcp.tool()
+async def get_campaign_anti_promo(campaign_id: int, include_text: bool = False) -> str:
+    """
+    Show a campaign's Gmail anti-promo hidden text: whether it is ready, how it was
+    written and, for an A/B test that has started sending, how each half did
+    (deliveries, opens, clicks, bounces and spam complaints).
+
+    Args:
+        campaign_id: ID of the campaign
+        include_text: Also return the hidden text itself (HTML, often 20 KB or more)
+    """
+    async def _get_anti_promo_logic() -> str:
+        client = get_client()
+        result = await client.get_campaign_anti_promo(campaign_id)
+        data = result.get("data", {}) if isinstance(result, dict) else {}
+        return _format_anti_promo(campaign_id, data, include_text)
+
+    return await safe_execute_async(_get_anti_promo_logic)  # type: ignore[no-any-return]
+
+
+ANTI_PROMO_STATUS = {
+    "pending": "queued to be written",
+    "running": "being written",
+    "ready": "ready",
+    "failed": "failed",
+}
+
+
+def _format_anti_promo(campaign_id: int, data: dict[str, Any], include_text: bool) -> str:
+    lines = [f"Anti-promo text of campaign {campaign_id}"]
+    if data.get("configured") is False:
+        lines.append(
+            "AI is not set up on this Listmonk server (no AI key), so no text can be written."
+        )
+
+    status = data.get("status")
+    if not status:
+        lines.append(
+            "Status: not written yet. It is written when the campaign is sent or "
+            "scheduled with anti_promo on."
+        )
+    else:
+        text = f"Status: {ANTI_PROMO_STATUS.get(status, status)}"
+        progress = data.get("progress") or {}
+        if status == "running":
+            step = progress.get("step")
+            if step:
+                text += f" ({step}"
+                if progress.get("total"):
+                    text += f", {progress.get('done', 0)} of {progress['total']} sentences"
+                text += ")"
+            if data.get("elapsed_seconds"):
+                text += f", {data['elapsed_seconds']} s so far"
+        if status == "failed" and data.get("error"):
+            text += f": {data['error']}"
+        lines.append(text)
+    if data.get("stale"):
+        lines.append(
+            "The subject or body changed after the text was written; it is written "
+            "again when the campaign is sent or scheduled."
+        )
+    if data.get("held"):
+        lines.append("The campaign is scheduled and waits for this text before it sends.")
+
+    stats = data.get("stats") or {}
+    if stats:
+        parts = [f"{stats.get('words', 0):,} words"]
+        if stats.get("flagged") is not None:
+            parts.append(
+                f"{stats.get('rewritten', 0)} of {stats.get('flagged', 0)} flagged "
+                f"sentences rewritten, {stats.get('remaining', 0)} left"
+            )
+        if stats.get("dropped"):
+            parts.append(f"{stats['dropped']} copied or off-rule paragraphs dropped")
+        if stats.get("trimmed"):
+            parts.append(f"{stats['trimmed']:,} words cut for length")
+        if stats.get("duration_ms"):
+            parts.append(f"written in {stats['duration_ms'] / 1000:.0f} s")
+        if stats.get("writer_model"):
+            parts.append(f"model {stats['writer_model']}")
+        lines.append("Text: " + "; ".join(parts))
+
+    halves = data.get("ab") or []
+    if halves:
+        lines.append("A/B results:")
+        for h in sorted(halves, key=lambda x: not x.get("with_text")):
+            delivered = int(h.get("delivered") or 0)
+
+            def rate(n: Any, base: int = delivered) -> str:
+                return f"{int(n or 0):,}" + (f" ({int(n or 0) / base:.1%})" if base else "")
+
+            label = "With text" if h.get("with_text") else "Without text"
+            lines.append(
+                f"- {label}: {delivered:,} delivered, opens {rate(h.get('opens'))}, "
+                f"clicks {rate(h.get('clicks'))}, bounces {rate(h.get('bounces'))}, "
+                f"spam complaints {rate(h.get('complaints'))}"
+            )
+
+    if include_text and data.get("html"):
+        lines.append("")
+        lines.append("Text:")
+        lines.append(str(data["html"]))
+    return "\n".join(lines)
 
 
 # Campaign Resources
