@@ -19,6 +19,20 @@ class ListmonkAPIError(Exception):
         self.response = response
 
 
+def campaign_list_ids(campaign: object) -> frozenset[int] | None:
+    """Return a complete, nonempty audience. Never silently drop an invalid ID."""
+    lists = campaign.get("lists") if isinstance(campaign, dict) else None
+    if not isinstance(lists, list) or not lists:
+        return None
+    ids: set[int] = set()
+    for item in lists:
+        list_id = item.get("id") if isinstance(item, dict) else None
+        if type(list_id) is not int or list_id <= 0 or list_id in ids:
+            return None
+        ids.add(list_id)
+    return frozenset(ids)
+
+
 class ListmonkClient:
     """Async HTTP client for Listmonk API operations."""
 
@@ -77,7 +91,9 @@ class ListmonkClient:
         endpoint: str,
         params: dict[str, Any] | None = None,
         json_data: dict[str, Any] | None = None,
-        retry_count: int = 0
+        retry_count: int = 0,
+        *,
+        retry: bool = True
     ) -> dict[str, Any]:
         """Make HTTP request with retry logic and error handling."""
         client = self._get_client()
@@ -94,7 +110,7 @@ class ListmonkClient:
             return await self._handle_response(response)
 
         except httpx.RequestError as e:
-            if retry_count < self.config.max_retries:
+            if retry and retry_count < self.config.max_retries:
                 await asyncio.sleep(2 ** retry_count)  # Exponential backoff
                 return await self._request(method, endpoint, params, json_data, retry_count + 1)
 
@@ -329,7 +345,9 @@ class ListmonkClient:
         template_id: int | None = None,
         tags: list[str] | None = None,
         daily_limit: int | None = None,
-        exclude_unengaged: int | None = None
+        exclude_unengaged: int | None = None,
+        anti_promo: bool | None = None,
+        anti_promo_ab: bool | None = None
     ) -> dict[str, Any]:
         """Create a new campaign."""
         data: dict[str, Any] = {
@@ -349,6 +367,10 @@ class ListmonkClient:
             data["daily_limit"] = daily_limit
         if exclude_unengaged is not None:
             data["exclude_unengaged"] = exclude_unengaged
+        if anti_promo is not None:
+            data["anti_promo"] = anti_promo
+        if anti_promo_ab is not None:
+            data["anti_promo_ab"] = anti_promo_ab
 
         return await self._request("POST", "/api/campaigns", json_data=data)
 
@@ -361,21 +383,33 @@ class ListmonkClient:
         body: str | None = None,
         tags: list[str] | None = None,
         daily_limit: int | None = None,
-        exclude_unengaged: int | None = None
+        exclude_unengaged: int | None = None,
+        anti_promo: bool | None = None,
+        anti_promo_ab: bool | None = None,
+        send_at: str | None = None,
+        expected_list_ids: frozenset[int] | None = None
     ) -> dict[str, Any]:
         """Update an existing campaign.
 
-        If lists is not provided, fetches the current campaign's lists to preserve them.
-        Fields left as None are not sent, so Listmonk keeps their current values.
+        Listmonk merges the request onto the stored campaign, except for lists
+        and attribs: it replaces lists with the request's (none when left out)
+        and clears attribs when they are left out. So both are read from the
+        current campaign and sent back unless lists is given. Other fields left
+        as None are not sent, so Listmonk keeps their current values.
+        Attachments are kept when "media" is left out.
+        When scheduling, expected_list_ids pins the audience that passed
+        the individual list permission checks.
         """
-        # If lists not provided, fetch current campaign to get existing lists
+        current = (await self.get_campaign(campaign_id)).get("data", {})
+        # Scheduling reads the campaign again after checking list permissions.
+        # Don't overwrite another editor's audience or submit unchecked IDs.
+        if expected_list_ids is not None:
+            if lists is not None or campaign_list_ids(current) != expected_list_ids:
+                raise ListmonkAPIError("Campaign audience changed during list verification. Update stopped.")
         if lists is None:
-            current = await self.get_campaign(campaign_id)
-            campaign_data = current.get("data", {})
-            current_lists = campaign_data.get("lists", [])
-            lists = [lst.get("id") for lst in current_lists if lst.get("id")]
+            lists = [lst.get("id") for lst in current.get("lists", []) if lst.get("id")]
 
-        data: dict[str, Any] = {"lists": lists}
+        data: dict[str, Any] = {"lists": lists, "attribs": current.get("attribs") or {}}
         if name is not None:
             data["name"] = name
         if subject is not None:
@@ -388,8 +422,25 @@ class ListmonkClient:
             data["daily_limit"] = daily_limit
         if exclude_unengaged is not None:
             data["exclude_unengaged"] = exclude_unengaged
+        if anti_promo is not None:
+            data["anti_promo"] = anti_promo
+        if anti_promo_ab is not None:
+            data["anti_promo_ab"] = anti_promo_ab
+        if send_at is not None:
+            data["send_at"] = send_at
+            # A timeout can follow a committed reschedule. The tool reads
+            # the campaign back rather than replaying the update.
+            return await self._request("PUT", f"/api/campaigns/{campaign_id}", json_data=data, retry=False)
 
         return await self._request("PUT", f"/api/campaigns/{campaign_id}", json_data=data)
+
+    async def get_campaign_anti_promo(self, campaign_id: int) -> dict[str, Any]:
+        """Get a campaign's Gmail anti-promo text: its status, stats and, for a
+        started A/B test, the results of each half.
+
+        Requires the KVSocial Listmonk fork v6.2.0-kvs.12 or later.
+        """
+        return await self._request("GET", f"/api/campaigns/{campaign_id}/anti-promo")
 
     async def get_recipient_estimate(
         self, list_ids: list[int], campaign_type: str = "regular", exclude_unengaged: int = 0
@@ -412,12 +463,22 @@ class ListmonkClient:
 
     async def send_campaign(self, campaign_id: int) -> dict[str, Any]:
         """Send a campaign immediately."""
-        return await self._request("PUT", f"/api/campaigns/{campaign_id}/status", json_data={"status": "running"})
+        # A lost response can follow a successful start. Never replay this write.
+        return await self._request(
+            "PUT", f"/api/campaigns/{campaign_id}/status", json_data={"status": "running"}, retry=False
+        )
 
-    async def schedule_campaign(self, campaign_id: int, send_at: str) -> dict[str, Any]:
-        """Schedule a campaign for future delivery."""
-        data = {"status": "scheduled", "send_at": send_at}
-        return await self._request("PUT", f"/api/campaigns/{campaign_id}/status", json_data=data)
+    async def schedule_campaign(self, campaign_id: int) -> dict[str, Any]:
+        """Set a campaign's status to scheduled.
+
+        Listmonk's status endpoint reads only the status, so the send time must
+        be saved first with update_campaign(send_at=...). Its response is the
+        campaign as it was before the change, with only the status replaced:
+        read the campaign again for what was stored.
+        """
+        return await self._request(
+            "PUT", f"/api/campaigns/{campaign_id}/status", json_data={"status": "scheduled"}, retry=False
+        )
 
     async def get_campaign_preview(self, campaign_id: int) -> dict[str, Any]:
         """Get campaign HTML preview."""

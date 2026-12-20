@@ -9,7 +9,7 @@ from typing import Any
 import typer
 from mcp.server import FastMCP
 
-from .client import ListmonkAPIError, ListmonkClient, create_client
+from .client import ListmonkAPIError, ListmonkClient, campaign_list_ids, create_client
 from .config import Config, load_config, validate_config
 from .exceptions import safe_execute_async
 
@@ -602,6 +602,8 @@ async def get_campaigns(
             exclude_n = int(c.get("exclude_unengaged") or 0)
             if exclude_n > 0:
                 item += f" | Skips unengaged (last {exclude_n})"
+            if c.get("anti_promo"):
+                item += " | Anti-promo (A/B)" if c.get("anti_promo_ab") else " | Anti-promo"
             campaign_items.append(item)
 
         return f"Found {total} campaigns (showing {len(campaigns)}):\n" + "\n".join(campaign_items)
@@ -624,15 +626,17 @@ async def get_campaign(campaign_id: int) -> str:
         campaign = result.get("data", {})
         body = campaign.get('body', 'No content')
         lists_str = ", ".join(str(lst.get("id")) for lst in campaign.get("lists", []))
+        anti_promo_line = await _anti_promo_line(client, campaign)
 
         return f"""Campaign ID: {campaign.get('id')}
 Name: {campaign.get('name')}
 Subject: {campaign.get('subject')}
 Status: {campaign.get('status')}
+Saved send time: {campaign.get('send_at') or 'none'}
 Template ID: {campaign.get('template_id')}
 Lists: [{lists_str}]
 Content Type: {campaign.get('content_type', 'richtext')}
-Daily Limit: {_daily_limit_summary(campaign)}{_exclude_unengaged_line(campaign)}
+Daily Limit: {_daily_limit_summary(campaign)}{_exclude_unengaged_line(campaign)}{anti_promo_line}
 
 Body:
 {body}"""
@@ -651,7 +655,9 @@ async def create_campaign(
     template_id: int | None = None,
     tags: list[str] | None = None,
     daily_limit: int = 0,
-    exclude_unengaged: int = 0
+    exclude_unengaged: int = 0,
+    anti_promo: bool = False,
+    anti_promo_ab: bool | None = None
 ) -> str:
     """
     Create a new email campaign.
@@ -672,6 +678,20 @@ async def create_campaign(
             campaigns more than 48 hours ago and have not opened or clicked anything
             since the oldest of those. Subscribers with fewer deliveries are kept.
             Regular campaigns only.
+        anti_promo: Add the Gmail anti-promo hidden text (default off). EXPERIMENTAL.
+            An AI writes about 3,000 words on the email's topics, free of spam-trigger
+            words, and adds them to the email hidden, to keep it out of Gmail's
+            Promotions tab. In tests it moved soft-promotional emails (webinar
+            invites, product notes) to Primary or Updates, but it did not help
+            hard-sell emails (discounts, deadlines, "last chance"). Google's sender
+            guidelines advise against hidden content, so it can hurt sender
+            reputation: turn it on only when the user asks for it, and keep the A/B
+            test on. HTML campaigns only (not plain). Needs the KVSocial Listmonk
+            fork v6.2.0-kvs.12 or later with an AI key.
+        anti_promo_ab: With anti_promo, give the text to only half the recipients so
+            the halves can be compared (get_campaign_anti_promo shows each half's
+            results). On by default whenever anti_promo is turned on; set it to
+            false to give every recipient the text.
     """
     async def _create_campaign_logic() -> str:
         client = get_client()
@@ -687,6 +707,12 @@ async def create_campaign(
         exclude_error = _exclude_unengaged_error(exclude_unengaged, type)
         if exclude_error:
             return exclude_error
+        anti_promo_error = _anti_promo_error(anti_promo, anti_promo_ab, content_type)
+        if anti_promo_error:
+            return anti_promo_error
+        # While the feature is being tested, turning it on runs an A/B test
+        # unless the caller asks for every recipient to get the text.
+        ab = anti_promo_ab if anti_promo_ab is not None else anti_promo
 
         # Resolve each ID before creating anything so a stale or mistyped ID
         # cannot silently produce a campaign with the wrong audience.
@@ -708,7 +734,9 @@ async def create_campaign(
             template_id=template_id,
             tags=tags or [],
             daily_limit=daily_limit,
-            exclude_unengaged=exclude_unengaged or None
+            exclude_unengaged=exclude_unengaged or None,
+            anti_promo=anti_promo or None,
+            anti_promo_ab=ab or None
         )
 
         campaign_data = result.get("data", {})
@@ -729,6 +757,8 @@ async def create_campaign(
             message += f". Daily limit: {daily_limit:,}/day"
         if exclude_unengaged:
             message += _exclude_unengaged_outcome(campaign_data, exclude_unengaged)
+        if anti_promo:
+            message += _anti_promo_outcome(campaign_data, True, ab)
         return message
 
     return await safe_execute_async(_create_campaign_logic)  # type: ignore[no-any-return]
@@ -743,7 +773,9 @@ async def update_campaign(
     body: str | None = None,
     tags: list[str] | None = None,
     daily_limit: int | None = None,
-    exclude_unengaged: int | None = None
+    exclude_unengaged: int | None = None,
+    anti_promo: bool | None = None,
+    anti_promo_ab: bool | None = None
 ) -> str:
     """
     Update an existing campaign.
@@ -765,6 +797,23 @@ async def update_campaign(
             how many recent campaigns to check. Leave this out to keep the current
             setting. It can only change before a campaign starts sending; after
             that Listmonk keeps the value the campaign started with.
+        anti_promo: Turn the Gmail anti-promo hidden text on (true) or off (false).
+            Leave this out to keep the current setting. EXPERIMENTAL.
+            An AI writes about 3,000 words on the email's topics, free of spam-trigger
+            words, and adds them to the email hidden, to keep it out of Gmail's
+            Promotions tab. In tests it moved soft-promotional emails (webinar
+            invites, product notes) to Primary or Updates, but it did not help
+            hard-sell emails (discounts, deadlines, "last chance"). Google's sender
+            guidelines advise against hidden content, so it can hurt sender
+            reputation: turn it on only when the user asks for it, and keep the A/B
+            test on. HTML campaigns only (not plain). Needs the KVSocial Listmonk
+            fork v6.2.0-kvs.12 or later with an AI key.
+            It can only change before the campaign starts sending.
+        anti_promo_ab: With anti_promo, give the text to only half the recipients so
+            the halves can be compared (get_campaign_anti_promo shows each half's
+            results). On by default whenever anti_promo is turned on; set it to
+            false to give every recipient the text. Leave this
+            out to keep the current setting.
     """
     async def _update_campaign_logic() -> str:
         if daily_limit is not None and daily_limit < 0:
@@ -772,7 +821,20 @@ async def update_campaign(
         exclude_error = _exclude_unengaged_error(exclude_unengaged)
         if exclude_error:
             return exclude_error
+        if anti_promo is False and anti_promo_ab:
+            return _anti_promo_error(anti_promo, anti_promo_ab) or ""
         client = get_client()
+
+        ab = anti_promo_ab
+        if anti_promo or (anti_promo is None and anti_promo_ab):
+            current = (await client.get_campaign(campaign_id)).get("data", {})
+            on = anti_promo if anti_promo is not None else bool(current.get("anti_promo"))
+            anti_promo_error = _anti_promo_error(on, anti_promo_ab, current.get("content_type"))
+            if anti_promo_error:
+                return anti_promo_error
+            # Turning the text on runs an A/B test unless the caller says otherwise.
+            if anti_promo and ab is None and not current.get("anti_promo"):
+                ab = True
         result = await client.update_campaign(
             campaign_id=campaign_id,
             name=name,
@@ -781,16 +843,177 @@ async def update_campaign(
             body=body,
             tags=tags,
             daily_limit=daily_limit,
-            exclude_unengaged=exclude_unengaged
+            exclude_unengaged=exclude_unengaged,
+            anti_promo=anti_promo,
+            anti_promo_ab=ab
         )
 
         message = f"Successfully updated campaign {campaign_id}"
+        data = result.get("data", {}) if isinstance(result, dict) else {}
         if exclude_unengaged is not None:
-            data = result.get("data", {}) if isinstance(result, dict) else {}
             message += _exclude_unengaged_outcome(data, exclude_unengaged)
+        if anti_promo is not None or ab is not None:
+            message += _anti_promo_outcome(data, anti_promo, ab)
         return message
 
     return await safe_execute_async(_update_campaign_logic)  # type: ignore[no-any-return]
+
+
+def _parse_time(value: Any) -> datetime | None:
+    """Parse a time from Listmonk, or return None."""
+    if not value or not isinstance(value, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else None
+
+
+def _iso(when: datetime) -> str:
+    """Format a time in UTC the way Listmonk reads it (RFC 3339)."""
+    return when.astimezone(UTC).isoformat().replace("+00:00", "Z")
+
+
+def _parse_send_at(send_at: str) -> datetime | str:
+    """Parse a requested send time, or return an error message."""
+    try:
+        when = datetime.fromisoformat(send_at.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return (
+            f"Error: send_at {send_at!r} is not an ISO 8601 time; use for example "
+            "'2026-12-25T10:00:00Z'."
+        )
+    if when.tzinfo is None:
+        return (
+            f"Error: send_at {send_at!r} has no timezone; add one, for example 'Z' for "
+            "UTC or '+05:45'."
+        )
+    if when <= datetime.now(UTC):
+        return f"Error: send_at {send_at!r} is in the past; Listmonk only schedules future times."
+    return when
+
+
+ANTI_PROMO_HOW = (
+    "The text is written when the campaign is sent or scheduled, usually in 1 to 3 "
+    "minutes. Until it is ready the campaign shows as 'scheduled' and waits, then "
+    "sends by itself. get_campaign_anti_promo shows its progress"
+)
+
+
+def _anti_promo_error(
+    anti_promo: bool | None, anti_promo_ab: bool | None, content_type: str | None = None
+) -> str | None:
+    """Check anti-promo settings the way Listmonk applies them."""
+    if anti_promo_ab and not anti_promo:
+        return "Error: anti_promo_ab (the A/B test) only applies when anti_promo is on."
+    if anti_promo and content_type == "plain":
+        return (
+            "Error: the anti-promo text only works with HTML campaigns (richtext, html "
+            "or markdown), not plain text."
+        )
+    return None
+
+
+async def _anti_promo_line(client: Any, campaign: dict[str, Any]) -> str:
+    """Return the "Anti-promo" line for a campaign, or "" if the server doesn't support it.
+
+    Listmonk's single-campaign response has no text status (only the campaign
+    list fills anti_promo_status), so it is read from the anti-promo endpoint.
+    """
+    if "anti_promo" not in campaign:
+        return ""
+    if not campaign.get("anti_promo"):
+        return "\nAnti-promo: off"
+    who = (
+        "A/B test, half the recipients get the hidden text"
+        if campaign.get("anti_promo_ab")
+        else "every recipient gets the hidden text"
+    )
+    state = await _read_anti_promo_state(client, campaign["id"])
+    return f"\nAnti-promo: on, {who}; text: {state}"
+
+
+async def _read_anti_promo_state(client: ListmonkClient, campaign_id: int) -> str:
+    """A scheduled campaign can be held by a failed or missing generation."""
+    try:
+        result = await client.get_campaign_anti_promo(campaign_id)
+    except ListmonkAPIError as e:
+        return f"status unavailable ({e})"
+    data = result.get("data") if isinstance(result, dict) else None
+    if not isinstance(data, dict) or not data:
+        return "status unavailable"
+    return _anti_promo_state(data)
+
+
+ANTI_PROMO_STATUS = {
+    "pending": "queued to be written",
+    "running": "being written",
+    "ready": "ready",
+    "failed": "failed",
+}
+
+
+def _anti_promo_state(data: dict[str, Any]) -> str:
+    """Describe the text's state from Listmonk's anti-promo endpoint response."""
+    status = data.get("status")
+    if not status:
+        text = "not written yet; it is written when the campaign is sent or scheduled"
+        if data.get("configured") is False:
+            text = "not written yet, and AI is not set up on this Listmonk server (no AI key), so it can't be"
+    else:
+        text = ANTI_PROMO_STATUS.get(status, status)
+        progress = data.get("progress") or {}
+        if status == "running":
+            step = progress.get("step")
+            if step:
+                text += f" ({step}"
+                if progress.get("total"):
+                    text += f", {progress.get('done', 0)} of {progress['total']} sentences"
+                text += ")"
+            if data.get("elapsed_seconds"):
+                text += f", {data['elapsed_seconds']} s so far"
+        if status == "failed":
+            if data.get("error"):
+                text += f": {data['error']}"
+            if not data.get("held"):
+                text += ". It is tried again when the campaign is sent or scheduled"
+        if data.get("stale"):
+            text += (
+                ", but out of date: the subject or body changed after it was written. "
+                "It is written again when the campaign is sent or scheduled"
+            )
+    if data.get("held"):
+        text += ". The campaign is scheduled and waits for this text before it sends"
+    return text
+
+
+def _anti_promo_outcome(
+    campaign: dict[str, Any], anti_promo: bool | None, anti_promo_ab: bool | None
+) -> str:
+    """Describe what Listmonk stored for the anti-promo settings after a create or update."""
+    if "anti_promo" not in campaign:
+        return (
+            ". Warning: this Listmonk server did not confirm anti_promo; it needs the "
+            "KVSocial fork v6.2.0-kvs.12 or later, so the setting may not have been saved"
+        )
+    on = bool(campaign.get("anti_promo"))
+    ab = bool(campaign.get("anti_promo_ab"))
+    if (anti_promo is not None and on != anti_promo) or (
+        on and anti_promo_ab is not None and ab != anti_promo_ab
+    ):
+        return (
+            ". Note: Listmonk kept the anti-promo settings because the campaign has "
+            "already started sending"
+        )
+    if not on:
+        return ". Anti-promo text is off"
+    who = (
+        "as an A/B test: half the recipients get it, so the halves can be compared"
+        if ab
+        else "for every recipient (no A/B test)"
+    )
+    return f". Hidden anti-promo text is on, {who}. {ANTI_PROMO_HOW}"
 
 
 MAX_EXCLUDE_UNENGAGED = 10
@@ -975,14 +1198,59 @@ async def send_campaign(campaign_id: int) -> str:
     """
     Send a campaign immediately.
 
+    The send request is issued once. If its outcome is uncertain, check
+    get_campaign before retrying.
+
     Args:
         campaign_id: ID of the campaign to send
     """
     async def _send_campaign_logic() -> str:
         client = get_client()
-        await client.send_campaign(campaign_id)
+        write_error = ""
+        try:
+            await client.send_campaign(campaign_id)
+        except ListmonkAPIError as e:
+            # A rejected request (e.g. an already finished campaign) isn't a
+            # successful send. Transport errors, timeouts and 5xx are ambiguous.
+            if e.status_code is not None and 400 <= e.status_code < 500 and e.status_code != 408:
+                raise
+            write_error = f" Send request error: {e}."
 
-        return f"Successfully sent campaign {campaign_id}"
+        # The status response shows the requested status, not the stored one:
+        # Listmonk schedules a campaign that has a send time instead of sending it.
+        try:
+            camp = (await client.get_campaign(campaign_id)).get("data")
+        except ListmonkAPIError as e:
+            camp = None
+            write_error += f" Verification error: {e}."
+        status = camp.get("status") if isinstance(camp, dict) else None
+        if not isinstance(camp, dict) or status not in (
+            "running", "finished", "scheduled", "draft", "paused", "cancelled"
+        ):
+            return (
+                f"Error: could not verify the send for campaign {campaign_id}. It may already "
+                f"have started. Check get_campaign before retrying.{write_error}"
+            )
+        if status in ("running", "finished"):
+            return f"Campaign {campaign_id} is {status}."
+        if status != "scheduled":
+            caution = " Check get_campaign before retrying." if write_error else ""
+            return f"Campaign {campaign_id} is {status}.{write_error}{caution}"
+
+        send_at = _parse_time(camp.get("send_at"))
+        if send_at is None:
+            message = f"Campaign {campaign_id} is scheduled. Its send time is unavailable."
+        elif send_at > datetime.now(UTC):
+            message = (
+                f"Campaign {campaign_id} was not sent now: it has a saved send time, "
+                f"{_iso(send_at)}, so Listmonk scheduled it for then. To send it sooner, "
+                "schedule it for a nearer time with schedule_campaign."
+            )
+        else:
+            message = f"Campaign {campaign_id} is scheduled to start now."
+        if camp.get("anti_promo"):
+            message += f" Anti-promo text: {await _read_anti_promo_state(client, campaign_id)}"
+        return message
 
     return await safe_execute_async(_send_campaign_logic)  # type: ignore[no-any-return]
 
@@ -990,19 +1258,201 @@ async def send_campaign(campaign_id: int) -> str:
 @mcp.tool()
 async def schedule_campaign(campaign_id: int, send_at: str) -> str:
     """
-    Schedule a campaign for future delivery.
+    Schedule a draft, paused or scheduled campaign to send at a set time. A
+    scheduled campaign gets the new time. Requires read access to every
+    attached list so the update can preserve the audience.
 
     Args:
         campaign_id: ID of the campaign to schedule
-        send_at: ISO datetime string for when to send (e.g., '2024-12-25T10:00:00Z')
+        send_at: When to send, as an ISO 8601 time with a timezone, in the future
+            (e.g., '2026-12-25T10:00:00Z' or '2026-12-25T15:45:00+05:45')
     """
     async def _schedule_campaign_logic() -> str:
-        client = get_client()
-        await client.schedule_campaign(campaign_id, send_at)
+        when = _parse_send_at(send_at)
+        if isinstance(when, str):
+            return when
+        iso = _iso(when)
 
-        return f"Successfully scheduled campaign {campaign_id} for {send_at}"
+        client = get_client()
+        before = (await client.get_campaign(campaign_id)).get("data", {})
+        status = before.get("status")
+        if status not in ("draft", "paused", "scheduled"):
+            return (
+                f"Error: campaign {campaign_id} is {status}; only draft, paused or "
+                "scheduled campaigns can be scheduled."
+            )
+
+        # Listmonk allows campaign access through any one list, but filters
+        # individual lists on update. Resolve every target before any write.
+        audience = campaign_list_ids(before)
+        if audience is None:
+            return f"Error: cannot verify the audience for campaign {campaign_id}. No changes made."
+        for list_id in sorted(audience):
+            try:
+                target = (await client.get_list(list_id)).get("data")
+            except ListmonkAPIError as e:
+                return f"Error: cannot verify access to list {list_id}. No changes made. {e}"
+            if not isinstance(target, dict) or type(target.get("id")) is not int or target["id"] != list_id:
+                return f"Error: cannot verify list {list_id}. No changes made."
+
+        # Listmonk's status endpoint ignores send_at, so the time is saved with
+        # a campaign update first. The update keeps the campaign's other settings.
+        write_error = ""
+        audience_mismatch = False
+        try:
+            result = await client.update_campaign(campaign_id, send_at=iso, expected_list_ids=audience)
+            saved = result.get("data") or {}
+            audience_mismatch = campaign_list_ids(saved) != audience
+            if (
+                not audience_mismatch
+                and _parse_time(saved.get("send_at")) == when
+                and saved.get("status") in ("draft", "paused")
+            ):
+                await client.schedule_campaign(campaign_id)
+        except ListmonkAPIError as e:
+            # Either write may have committed before the response was lost.
+            write_error = f" Scheduling request error: {e}."
+
+        try:
+            after = (await client.get_campaign(campaign_id)).get("data")
+        except ListmonkAPIError as e:
+            after = None
+            write_error += f" Verification error: {e}."
+        if not isinstance(after, dict) or not after.get("status") or "send_at" not in after:
+            return (
+                f"Error: could not verify campaign {campaign_id} for {iso}. It may already be "
+                f"scheduled. Check get_campaign before retrying.{write_error}"
+            )
+        stored = _parse_time(after.get("send_at"))
+        if audience_mismatch or campaign_list_ids(after) != audience:
+            return (
+                f"Error: campaign {campaign_id} audience changed or could not be verified. "
+                f"Listmonk reports {after['status']} with send time {after.get('send_at')!r}. "
+                f"Check the recipient lists and the scheduled time in Listmonk now.{write_error}"
+            )
+        if after.get("status") != "scheduled" or stored != when:
+            actual_time = after.get("send_at") or "no send time"
+            return (
+                f"Error: requested schedule for campaign {campaign_id} was {iso}. "
+                f"Listmonk reports {after['status']} with {actual_time}.{write_error}"
+            )
+
+        message = f"Successfully scheduled campaign {campaign_id} for {iso}"
+        old = _parse_time(before.get("send_at"))
+        if old and old != when:
+            message += f" (was {_iso(old)})"
+        if after.get("anti_promo"):
+            state = await _read_anti_promo_state(client, campaign_id)
+            message += f". Anti-promo text: {state}"
+        return message
 
     return await safe_execute_async(_schedule_campaign_logic)  # type: ignore[no-any-return]
+
+
+@mcp.tool()
+async def get_campaign_anti_promo(campaign_id: int, include_text: bool = False) -> str:
+    """
+    Show a campaign's Gmail anti-promo hidden text: whether it is ready, how it was
+    written and, for an A/B test that has started sending, how each half did
+    (deliveries, opens, clicks, bounces and spam complaints).
+
+    Args:
+        campaign_id: ID of the campaign
+        include_text: Also return the hidden text itself (HTML, often 20 KB or more)
+    """
+    async def _get_anti_promo_logic() -> str:
+        client = get_client()
+        result = await client.get_campaign_anti_promo(campaign_id)
+        data = result.get("data", {}) if isinstance(result, dict) else {}
+        status = None
+        if data.get("ab"):
+            try:
+                status = (await client.get_campaign(campaign_id)).get("data", {}).get("status")
+            except ListmonkAPIError:
+                pass
+        return _format_anti_promo(campaign_id, data, include_text, status)
+
+    return await safe_execute_async(_get_anti_promo_logic)  # type: ignore[no-any-return]
+
+
+def _format_anti_promo(
+    campaign_id: int, data: dict[str, Any], include_text: bool, campaign_status: str | None = None
+) -> str:
+    lines = [f"Anti-promo text of campaign {campaign_id}", f"Status: {_anti_promo_state(data)}"]
+
+    stats = data.get("stats") or {}
+    if stats:
+        parts = [f"{stats.get('words', 0):,} words"]
+        if stats.get("flagged") is not None:
+            parts.append(
+                f"{stats.get('rewritten', 0)} of {stats.get('flagged', 0)} flagged "
+                f"sentences rewritten, {stats.get('remaining', 0)} left"
+            )
+        if stats.get("dropped"):
+            parts.append(f"{stats['dropped']} copied or off-rule paragraphs dropped")
+        if stats.get("trimmed"):
+            parts.append(f"{stats['trimmed']:,} words cut for length")
+        if stats.get("duration_ms"):
+            parts.append(f"written in {stats['duration_ms'] / 1000:.0f} s")
+        if stats.get("writer_model"):
+            parts.append(f"model {stats['writer_model']}")
+        lines.append("Text: " + "; ".join(parts))
+
+    halves = data.get("ab") or []
+    if halves:
+        lines.extend(_format_ab(halves, campaign_status))
+
+    if include_text and data.get("html"):
+        lines.append("")
+        lines.append("Text:")
+        lines.append(str(data["html"]))
+    return "\n".join(lines)
+
+
+def _format_ab(halves: list[dict[str, Any]], campaign_status: str | None) -> list[str]:
+    """Format each A/B half's results.
+
+    Listmonk counts distinct subscribers per half: "delivered" from the email
+    provider's delivery events, opens, clicks, bounces, and spam complaints
+    (complaint bounces and spam reports). It does not record how many emails
+    each half was sent, so bounces have no rate. Opens, clicks and complaints
+    are shown as a share of delivered emails only when that is meaningful:
+    with no delivery events, or more of them than deliveries (some delivery
+    events missing), the raw count is shown instead.
+    """
+    lines = ["A/B results (distinct subscribers; rates are of delivered emails):"]
+    missing = False
+
+    def count(h: dict[str, Any], key: str) -> str:
+        nonlocal missing
+        n, base = int(h.get(key) or 0), int(h.get("delivered") or 0)
+        if base and n <= base:
+            return f"{n:,} ({n / base:.1%})"
+        if n:
+            missing = True
+        return f"{n:,}"
+
+    for h in sorted(halves, key=lambda x: not x.get("with_text")):
+        delivered = int(h.get("delivered") or 0)
+        label = "With text" if h.get("with_text") else "Without text"
+        lines.append(
+            f"- {label}: {delivered:,} delivered; opens {count(h, 'opens')}; clicks "
+            f"{count(h, 'clicks')}; spam complaints {count(h, 'complaints')}; "
+            f"bounces {int(h.get('bounces') or 0):,}"
+        )
+    lines.append(
+        "Bounces are a count, not a rate: Listmonk doesn't record how many emails "
+        "each half was sent."
+    )
+    if missing:
+        lines.append(
+            "Some counts have no rate: there are fewer delivery events than opens, "
+            "clicks or complaints, so some delivery events are missing (they come from "
+            "the email provider's webhook)."
+        )
+    if campaign_status in ("running", "paused", "scheduled"):
+        lines.append(f"The campaign is {campaign_status}, not finished, so these numbers will change.")
+    return lines
 
 
 # Campaign Resources
