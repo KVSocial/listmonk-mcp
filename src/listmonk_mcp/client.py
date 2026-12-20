@@ -19,6 +19,20 @@ class ListmonkAPIError(Exception):
         self.response = response
 
 
+def campaign_list_ids(campaign: object) -> frozenset[int] | None:
+    """Return a complete, nonempty audience. Never silently drop an invalid ID."""
+    lists = campaign.get("lists") if isinstance(campaign, dict) else None
+    if not isinstance(lists, list) or not lists:
+        return None
+    ids: set[int] = set()
+    for item in lists:
+        list_id = item.get("id") if isinstance(item, dict) else None
+        if type(list_id) is not int or list_id <= 0 or list_id in ids:
+            return None
+        ids.add(list_id)
+    return frozenset(ids)
+
+
 class ListmonkClient:
     """Async HTTP client for Listmonk API operations."""
 
@@ -372,7 +386,8 @@ class ListmonkClient:
         exclude_unengaged: int | None = None,
         anti_promo: bool | None = None,
         anti_promo_ab: bool | None = None,
-        send_at: str | None = None
+        send_at: str | None = None,
+        expected_list_ids: frozenset[int] | None = None
     ) -> dict[str, Any]:
         """Update an existing campaign.
 
@@ -382,8 +397,15 @@ class ListmonkClient:
         current campaign and sent back unless lists is given. Other fields left
         as None are not sent, so Listmonk keeps their current values.
         Attachments are kept when "media" is left out.
+        When scheduling, expected_list_ids pins the audience that passed
+        the individual list permission checks.
         """
         current = (await self.get_campaign(campaign_id)).get("data", {})
+        # Scheduling reads the campaign again after checking list permissions.
+        # Don't overwrite another editor's audience or submit unchecked IDs.
+        if expected_list_ids is not None:
+            if lists is not None or campaign_list_ids(current) != expected_list_ids:
+                raise ListmonkAPIError("Campaign audience changed during list verification. Update stopped.")
         if lists is None:
             lists = [lst.get("id") for lst in current.get("lists", []) if lst.get("id")]
 
@@ -441,7 +463,10 @@ class ListmonkClient:
 
     async def send_campaign(self, campaign_id: int) -> dict[str, Any]:
         """Send a campaign immediately."""
-        return await self._request("PUT", f"/api/campaigns/{campaign_id}/status", json_data={"status": "running"})
+        # A lost response can follow a successful start. Never replay this write.
+        return await self._request(
+            "PUT", f"/api/campaigns/{campaign_id}/status", json_data={"status": "running"}, retry=False
+        )
 
     async def schedule_campaign(self, campaign_id: int) -> dict[str, Any]:
         """Set a campaign's status to scheduled.

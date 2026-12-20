@@ -198,16 +198,18 @@ explicit operation.
 ## Sending and Scheduling
 
 - `schedule_campaign(campaign_id, send_at)` takes an ISO 8601 time with a
-  timezone, in the future (for example `2026-12-25T10:00:00Z`). Listmonk's
-  status endpoint ignores a send time, so the tool first saves it with a
-  campaign update (keeping the campaign's lists, attribs, attachments, content
-  and other settings), then sets the status to scheduled, then reads the
-  campaign back. It reports success only when Listmonk stored that status and
-  time; otherwise it says what was and wasn't saved. A campaign that is already
-  scheduled gets the new time.
-- `send_campaign(campaign_id)` reports what Listmonk did: a campaign with a
-  saved send time is scheduled for that time instead of sent, and the tool says
-  so.
+  timezone, in the future (for example `2026-12-25T10:00:00Z`). It checks read
+  access to every attached list before writing. If any list cannot be verified,
+  the campaign stays unchanged. The tool saves the time with a campaign update,
+  checks the list IDs before requesting scheduled status, then verifies the
+  stored audience, status and time. For an already scheduled campaign, the time
+  update itself changes the schedule. Avoid simultaneous edits during these
+  separate API calls. If the tool reports an audience mismatch, check the
+  campaign in Listmonk immediately.
+- `send_campaign(campaign_id)` submits one start request and reads the campaign
+  back, including after a timeout. A running campaign has started and may
+  still be sending. A campaign with a saved send time may stay scheduled.
+  If verification fails, check `get_campaign` before retrying.
 - `update_campaign` and the body-editing tools send the campaign's lists and
   attribs back with every update, because Listmonk replaces lists and clears
   attribs that an update leaves out.

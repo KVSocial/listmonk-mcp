@@ -352,6 +352,8 @@ async def test_schedule_lost_response(monkeypatch: pytest.MonkeyPatch, lost: str
     writes: list[str] = []
 
     def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/lists/4":
+            return httpx.Response(200, json={"data": {"id": 4}})
         if request.method == "PUT":
             step = "status" if request.url.path.endswith("/status") else "time"
             writes.append(step)
@@ -435,7 +437,8 @@ async def test_schedule_keeps_campaign_settings(client: Client) -> None:
     await server.schedule_campaign(153, _future())
 
     assert client.update_request is not None
-    assert set(client.update_request) == {"campaign_id", "send_at"}
+    assert set(client.update_request) == {"campaign_id", "send_at", "expected_list_ids"}
+    assert client.update_request["expected_list_ids"] == frozenset({628})
     assert client.campaign["anti_promo"] is False
     assert client.campaign["lists"] == [{"id": 628, "name": "Test"}]
 
@@ -465,7 +468,7 @@ async def test_client_update_sends_back_lists_and_attribs(monkeypatch: pytest.Mo
 
 
 async def test_send_now(client: Client) -> None:
-    assert await server.send_campaign(153) == "Successfully sent campaign 153"
+    assert await server.send_campaign(153) == "Campaign 153 is running."
     assert client.campaign["status"] == "running"
 
 
@@ -499,7 +502,7 @@ async def test_send_with_ready_anti_promo_text(client: Client) -> None:
     client.campaign["anti_promo"] = True
     client.anti_promo = {"configured": True, "status": "ready", "stale": False}
 
-    assert await server.send_campaign(153) == "Successfully sent campaign 153"
+    assert await server.send_campaign(153) == "Campaign 153 is running."
 
 
 async def test_send_reports_listmonk_error(client: Client) -> None:

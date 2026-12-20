@@ -9,7 +9,7 @@ from typing import Any
 import typer
 from mcp.server import FastMCP
 
-from .client import ListmonkAPIError, ListmonkClient, create_client
+from .client import ListmonkAPIError, ListmonkClient, campaign_list_ids, create_client
 from .config import Config, load_config, validate_config
 from .exceptions import safe_execute_async
 
@@ -1198,24 +1198,49 @@ async def send_campaign(campaign_id: int) -> str:
     """
     Send a campaign immediately.
 
+    The send request is issued once. If its outcome is uncertain, check
+    get_campaign before retrying.
+
     Args:
         campaign_id: ID of the campaign to send
     """
     async def _send_campaign_logic() -> str:
         client = get_client()
-        await client.send_campaign(campaign_id)
+        write_error = ""
+        try:
+            await client.send_campaign(campaign_id)
+        except ListmonkAPIError as e:
+            # A rejected request (e.g. an already finished campaign) isn't a
+            # successful send. Transport errors, timeouts and 5xx are ambiguous.
+            if e.status_code is not None and 400 <= e.status_code < 500 and e.status_code != 408:
+                raise
+            write_error = f" Send request error: {e}."
 
         # The status response shows the requested status, not the stored one:
         # Listmonk schedules a campaign that has a send time instead of sending it.
-        camp = (await client.get_campaign(campaign_id)).get("data", {})
-        status = camp.get("status")
+        try:
+            camp = (await client.get_campaign(campaign_id)).get("data")
+        except ListmonkAPIError as e:
+            camp = None
+            write_error += f" Verification error: {e}."
+        status = camp.get("status") if isinstance(camp, dict) else None
+        if not isinstance(camp, dict) or status not in (
+            "running", "finished", "scheduled", "draft", "paused", "cancelled"
+        ):
+            return (
+                f"Error: could not verify the send for campaign {campaign_id}. It may already "
+                f"have started. Check get_campaign before retrying.{write_error}"
+            )
         if status in ("running", "finished"):
-            return f"Successfully sent campaign {campaign_id}"
+            return f"Campaign {campaign_id} is {status}."
         if status != "scheduled":
-            return f"Campaign {campaign_id} was not sent: Listmonk reports it as {status}."
+            caution = " Check get_campaign before retrying." if write_error else ""
+            return f"Campaign {campaign_id} is {status}.{write_error}{caution}"
 
         send_at = _parse_time(camp.get("send_at"))
-        if send_at and send_at > datetime.now(UTC):
+        if send_at is None:
+            message = f"Campaign {campaign_id} is scheduled. Its send time is unavailable."
+        elif send_at > datetime.now(UTC):
             message = (
                 f"Campaign {campaign_id} was not sent now: it has a saved send time, "
                 f"{_iso(send_at)}, so Listmonk scheduled it for then. To send it sooner, "
@@ -1234,7 +1259,8 @@ async def send_campaign(campaign_id: int) -> str:
 async def schedule_campaign(campaign_id: int, send_at: str) -> str:
     """
     Schedule a draft, paused or scheduled campaign to send at a set time. A
-    scheduled campaign gets the new time.
+    scheduled campaign gets the new time. Requires read access to every
+    attached list so the update can preserve the audience.
 
     Args:
         campaign_id: ID of the campaign to schedule
@@ -1256,12 +1282,32 @@ async def schedule_campaign(campaign_id: int, send_at: str) -> str:
                 "scheduled campaigns can be scheduled."
             )
 
+        # Listmonk allows campaign access through any one list, but filters
+        # individual lists on update. Resolve every target before any write.
+        audience = campaign_list_ids(before)
+        if audience is None:
+            return f"Error: cannot verify the audience for campaign {campaign_id}. No changes made."
+        for list_id in sorted(audience):
+            try:
+                target = (await client.get_list(list_id)).get("data")
+            except ListmonkAPIError as e:
+                return f"Error: cannot verify access to list {list_id}. No changes made. {e}"
+            if not isinstance(target, dict) or type(target.get("id")) is not int or target["id"] != list_id:
+                return f"Error: cannot verify list {list_id}. No changes made."
+
         # Listmonk's status endpoint ignores send_at, so the time is saved with
         # a campaign update first. The update keeps the campaign's other settings.
         write_error = ""
+        audience_mismatch = False
         try:
-            saved = (await client.update_campaign(campaign_id, send_at=iso)).get("data") or {}
-            if _parse_time(saved.get("send_at")) == when and saved.get("status") in ("draft", "paused"):
+            result = await client.update_campaign(campaign_id, send_at=iso, expected_list_ids=audience)
+            saved = result.get("data") or {}
+            audience_mismatch = campaign_list_ids(saved) != audience
+            if (
+                not audience_mismatch
+                and _parse_time(saved.get("send_at")) == when
+                and saved.get("status") in ("draft", "paused")
+            ):
                 await client.schedule_campaign(campaign_id)
         except ListmonkAPIError as e:
             # Either write may have committed before the response was lost.
@@ -1278,6 +1324,12 @@ async def schedule_campaign(campaign_id: int, send_at: str) -> str:
                 f"scheduled. Check get_campaign before retrying.{write_error}"
             )
         stored = _parse_time(after.get("send_at"))
+        if audience_mismatch or campaign_list_ids(after) != audience:
+            return (
+                f"Error: campaign {campaign_id} audience changed or could not be verified. "
+                f"Listmonk reports {after['status']} with send time {after.get('send_at')!r}. "
+                f"Check the recipient lists and the scheduled time in Listmonk now.{write_error}"
+            )
         if after.get("status") != "scheduled" or stored != when:
             actual_time = after.get("send_at") or "no send time"
             return (
