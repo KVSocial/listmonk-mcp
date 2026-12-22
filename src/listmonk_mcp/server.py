@@ -1,5 +1,6 @@
 """Listmonk MCP Server using FastMCP framework."""
 
+import asyncio
 import logging
 import re
 from contextlib import asynccontextmanager
@@ -8,10 +9,12 @@ from typing import Any
 
 import typer
 from mcp.server import FastMCP
+from pydantic import ValidationError
 
 from .client import ListmonkAPIError, ListmonkClient, campaign_list_ids, create_client
 from .config import Config, load_config, validate_config
 from .exceptions import safe_execute_async
+from .models import SpamScore
 
 # Global state
 _client: ListmonkClient | None = None
@@ -759,6 +762,8 @@ async def create_campaign(
             message += _exclude_unengaged_outcome(campaign_data, exclude_unengaged)
         if anti_promo:
             message += _anti_promo_outcome(campaign_data, True, ab)
+        # Listmonk generates its own body for opt-in campaigns.
+        message += await _spam_score_line(campaign_data)
         return message
 
     return await safe_execute_async(_create_campaign_logic)  # type: ignore[no-any-return]
@@ -854,9 +859,119 @@ async def update_campaign(
             message += _exclude_unengaged_outcome(data, exclude_unengaged)
         if anti_promo is not None or ab is not None:
             message += _anti_promo_outcome(data, anti_promo, ab)
+        if subject is not None or body is not None:
+            message += await _spam_score_line(data)
         return message
 
     return await safe_execute_async(_update_campaign_logic)  # type: ignore[no-any-return]
+
+
+@mcp.tool()
+async def check_spam_score(
+    campaign_id: int | None = None,
+    subject: str | None = None,
+    body: str | None = None,
+    content_type: str | None = None
+) -> str:
+    """
+    Score an email by the spam trigger words in its subject and body, and list the
+    words found. Nothing is saved or sent.
+
+    The score is the spam words found per 100 words: under 2% is low, 2% to 3% is
+    medium, and over 3% is high. It is a writing guide, not a prediction of where
+    Gmail puts the email, and a high score doesn't stop a campaign from sending.
+    Many of the words are common ("get", "now", "free"), so reword where it reads
+    naturally instead of chasing 0%.
+
+    Args:
+        campaign_id: Score this saved campaign. A subject, body or content_type given
+            as well is used in place of the saved one, to try a change before saving it.
+        subject: Email subject line
+        body: Email content
+        content_type: Content type of the body (richtext, html, markdown, plain,
+            visual). Defaults to the campaign's, or richtext without a campaign.
+
+    Needs the KVSocial Listmonk fork v6.2.0-kvs.15 or later.
+    """
+    async def _check_spam_score_logic() -> str:
+        client = get_client()
+        if campaign_id is None and not subject and not body:
+            return "Error: Give a campaign_id, or a subject and body to check."
+
+        saved_subject, saved_body, saved_type = "", "", "richtext"
+        if campaign_id is not None:
+            campaign = await client.get_campaign(campaign_id)
+            saved_subject, saved_body, saved_type = _score_content(
+                campaign.get("data") if isinstance(campaign, dict) else None
+            )
+        try:
+            result = await client.get_spam_score(
+                subject if subject is not None else saved_subject,
+                body if body is not None else saved_body,
+                content_type or saved_type,
+            )
+        except ListmonkAPIError as e:
+            if e.status_code in (404, 405):
+                return "Error: This Listmonk server has no spam score. It needs v6.2.0-kvs.15 or later."
+            raise
+        return _format_spam_score(result)
+
+    return await safe_execute_async(_check_spam_score_logic)  # type: ignore[no-any-return]
+
+
+# How many of the spam words found are named in a reply that is about something else.
+_SPAM_WORDS_SHOWN = 10
+
+# How many seconds the reply to a save waits for the score.
+_SPAM_SCORE_WAIT = 5.0
+
+# A few spam words move the score of an email shorter than this a lot.
+_SHORT_EMAIL_WORDS = 100
+
+
+def _score_content(campaign: object) -> tuple[str, str, str]:
+    """Only score a saved campaign when Listmonk returned its content."""
+    if not isinstance(campaign, dict) or not all(
+        isinstance(campaign.get(key), str) for key in ("subject", "body", "content_type")
+    ):
+        raise ListmonkAPIError("Listmonk did not return the campaign content.")
+    return campaign["subject"], campaign["body"], campaign["content_type"]
+
+
+def _format_spam_score(result: object, max_words: int | None = None) -> str:
+    try:
+        data = SpamScore.model_validate(result.get("data") if isinstance(result, dict) else None, strict=True)
+    except ValidationError as exc:
+        raise ListmonkAPIError("Listmonk returned an invalid spam score.") from exc
+
+    text = f"Spam word score: {data.score:g}% ({data.level}), {data.count} found in {data.words:,} words"
+    matches = data.matches
+    if matches:
+        shown = matches[:max_words]
+        text += ": " + ", ".join(
+            m.phrase + (f" x{m.count}" if m.count > 1 else "") for m in shown
+        )
+        if len(shown) < len(matches):
+            text += f" and {len(matches) - len(shown)} more"
+    text += "."
+    if data.count and data.words < _SHORT_EMAIL_WORDS:
+        text += " The email is short, so a few words change the score a lot."
+    return text
+
+
+async def _spam_score_line(campaign: object) -> str:
+    """Return the score of a saved campaign as a line for a tool's reply, or
+    nothing if the server can't score it soon: the campaign is saved either way,
+    and a late reply could make the caller save it again."""
+    try:
+        subject, body, content_type = _score_content(campaign)
+        if not body:
+            return ""
+        async with asyncio.timeout(_SPAM_SCORE_WAIT):
+            result = await get_client().get_spam_score(subject, body, content_type)
+        return "\n" + _format_spam_score(result, _SPAM_WORDS_SHOWN)
+    except Exception:
+        return ""
 
 
 def _parse_time(value: Any) -> datetime | None:

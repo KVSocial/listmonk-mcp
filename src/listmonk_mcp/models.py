@@ -2,7 +2,7 @@
 
 from datetime import datetime
 from enum import Enum
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import (
     BaseModel,
@@ -113,6 +113,30 @@ class Subscriber(TimestampedModel, UUIDModel):
         if not isinstance(v, dict):
             raise ValueError("Attributes must be a dictionary")
         return v
+
+
+class SpamPhrase(BaseModel):
+    phrase: str = Field(min_length=1)
+    count: int = Field(gt=0)
+
+
+class SpamScore(BaseModel):
+    """Complete response data from the campaign editor's score endpoint."""
+    score: float = Field(ge=0, le=100, allow_inf_nan=False)
+    level: Literal["low", "medium", "high"]
+    words: int = Field(ge=0)
+    count: int = Field(ge=0)
+    matches: list[SpamPhrase]
+
+    @model_validator(mode="after")
+    def check_counts(self) -> "SpamScore":
+        if self.count > self.words or sum(m.count for m in self.matches) != self.count:
+            raise ValueError("Inconsistent spam phrase counts")
+        # The API rounds the percentage to two decimal places.
+        expected = 100 * self.count / self.words if self.words else 0
+        if abs(self.score - expected) > 0.005001:
+            raise ValueError("Spam score does not match the phrase count")
+        return self
 
 
 class Campaign(TimestampedModel, UUIDModel):
