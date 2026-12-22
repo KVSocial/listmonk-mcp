@@ -322,8 +322,10 @@ from sending.
 - `check_spam_score(campaign_id=...)` scores a saved campaign and lists the
   words found. `check_spam_score(subject=..., body=..., content_type=...)` scores
   a draft that isn't saved. Give both to try a change to a saved campaign.
-- `create_campaign`, and `update_campaign` when the subject or body changes, add
-  the score to their reply. On a server without the feature they leave it out.
+- `create_campaign` scores the saved content, including the message Listmonk
+  generates for opt-in campaigns. `update_campaign` scores the saved content
+  when you change the subject or body. Both tools confirm the save even when
+  the body is empty, the score is unavailable or scoring takes over five seconds.
 
 `get_mailing_lists` supports `page`, `per_page` (default 100), `query`, and
 `status`. The configured Listmonk server controls any maximum. The response

@@ -302,12 +302,14 @@ def handle_httpx_error(error: httpx.RequestError, endpoint: str | None = None) -
 def convert_listmonk_api_error(error: Exception) -> ListmonkMCPError:
     """Convert existing ListmonkAPIError to new exception hierarchy."""
 
-    # Handle the existing ListmonkAPIError from client.py
-    if hasattr(error, 'status_code') and hasattr(error, 'response'):
+    # A failed connection or timeout has no HTTP status to classify.
+    if isinstance(error, ListmonkAPIError) and isinstance(error.__cause__, httpx.RequestError):
+        return handle_httpx_error(error.__cause__)
+    if isinstance(error, ListmonkAPIError) and error.status_code is not None:
         return map_http_status_to_exception(
             status_code=error.status_code,
             message=str(error),
-            response_data=error.response if hasattr(error, 'response') else None
+            response_data=error.response
         )
 
     # Handle general exceptions

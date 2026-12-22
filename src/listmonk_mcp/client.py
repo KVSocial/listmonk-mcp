@@ -127,6 +127,8 @@ class ListmonkClient:
             return response_data  # type: ignore[no-any-return]
 
         # Handle API errors
+        if not isinstance(response_data, dict):
+            response_data = {}
         error_message = response_data.get("message", f"HTTP {response.status_code}")
         raise ListmonkAPIError(
             message=error_message,
