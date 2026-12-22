@@ -311,6 +311,20 @@ unless asked for.
 - On a Listmonk server without the feature, the tools warn that the setting
   was not confirmed rather than reporting success.
 
+## Spam Word Score
+
+This needs KVSocial Listmonk `v6.2.0-kvs.15` or later. It gives the same score as
+the campaign editor: the spam trigger words found per 100 words of the subject
+and content. Under 2% is low, 2% to 3% is medium, and over 3% is high. It is a
+writing guide: it doesn't predict where Gmail puts an email or stop a campaign
+from sending.
+
+- `check_spam_score(campaign_id=...)` scores a saved campaign and lists the
+  words found. `check_spam_score(subject=..., body=..., content_type=...)` scores
+  a draft that isn't saved. Give both to try a change to a saved campaign.
+- `create_campaign`, and `update_campaign` when the subject or body changes, add
+  the score to their reply. On a server without the feature they leave it out.
+
 `get_mailing_lists` supports `page`, `per_page` (default 100), `query`, and
 `status`. The configured Listmonk server controls any maximum. The response
 reports the API's total separately from the number of lists returned on the

@@ -442,6 +442,17 @@ class ListmonkClient:
         """
         return await self._request("GET", f"/api/campaigns/{campaign_id}/anti-promo")
 
+    async def get_spam_score(self, subject: str, body: str, content_type: str = "richtext") -> dict[str, Any]:
+        """Score a subject and body by the spam trigger words in them. Saves nothing.
+
+        Requires the KVSocial Listmonk fork v6.2.0-kvs.15 or later.
+        """
+        return await self._request(
+            "POST",
+            "/api/campaigns/spam-score",
+            json_data={"subject": subject, "body": body, "content_type": content_type},
+        )
+
     async def get_recipient_estimate(
         self, list_ids: list[int], campaign_type: str = "regular", exclude_unengaged: int = 0
     ) -> dict[str, Any]:
